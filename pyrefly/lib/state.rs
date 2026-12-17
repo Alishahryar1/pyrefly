@@ -23,7 +23,6 @@ pub(crate) mod pytest;
 pub(crate) mod require;
 pub(crate) mod semantic_tokens;
 pub(crate) mod state;
-mod step_slot;
 pub(crate) mod steps;
 pub(crate) mod subscriber;
 pub(crate) mod transaction_manager;

@@ -13,18 +13,21 @@
 //!
 //! # Ordering Protocol
 //!
+//! Only the holder of a module's computing flag computes or cleans its steps; evictions need only
+//! a `ReadToken` (see `StepsMut`).
+//!
 //! Writer (step computation):
-//!   1. Store step data (ArcSwap::store)
+//!   1. Fill the step's slot (release)
 //!   2. Release-store `current_step`
 //!
 //! Clean:
-//!   1. Reset step data and `current_step` (relaxed — not yet visible)
+//!   1. Reset step data and `current_step`
 //!   2. Release-store `checked` epoch (makes everything visible)
 //!
-//! Reader:
+//! Reader (with a `ReadToken` for the current epoch):
 //!   1. Acquire-load `checked` epoch (synchronizes with clean)
 //!   2. Acquire-load `current_step` (synchronizes with writer)
-//!   3. Load step data from ArcSwap (returns `Arc` — refcounted, safe)
+//!   3. Read the slot, announcing itself unless the value cannot be removed meanwhile
 //!
 //! # Key Invariant: No Epoch Changes During Reads
 //!
@@ -323,11 +326,13 @@ impl<'a> ComputeGuard<'a> {
         self.state.require()
     }
 
-    /// Compute the step, then release the computing flag and notify waiters.
-    /// Returns a `PostComputeGuard` for post-compute work (diffing, eviction).
+    /// Compute and publish the step, then release the computing flag and notify waiters.
+    /// `evictable` says whether its data may be evicted later. Returns a `PostComputeGuard` for
+    /// post-compute work (diffing, eviction).
     pub(crate) fn compute<Lookup: LookupExport + LookupAnswer>(
         self,
         ctx: &Context<Lookup>,
+        evictable: bool,
     ) -> PostComputeGuard<'a> {
         let ComputeGuard {
             state,
@@ -335,7 +340,7 @@ impl<'a> ComputeGuard<'a> {
             _computing,
         } = self;
         // SAFETY: `_computing` holds the computing flag.
-        unsafe { state.steps.writer() }.compute(todo, ctx);
+        unsafe { state.steps.writer() }.compute(todo, ctx, evictable);
         drop(_computing);
         PostComputeGuard { state }
     }

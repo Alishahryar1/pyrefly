@@ -22,6 +22,8 @@ use pyrefly_config::base::RecursionLimitConfig;
 use pyrefly_python::ignore::PhysicalLines;
 use pyrefly_python::module_key::ModuleKey;
 use pyrefly_python::sys_info::SysInfo;
+use pyrefly_step_slot::Reclaim;
+use pyrefly_step_slot::StepSlot;
 use pyrefly_types::stdlib::Stdlib;
 use pyrefly_util::uniques::UniqueFactory;
 use ruff_python_ast::ModModule;
@@ -49,7 +51,6 @@ use crate::state::memory::MemoryFilesLookup;
 use crate::state::require::Require;
 use crate::state::state::OldData;
 use crate::state::state::TransactionTimingCounters;
-use crate::state::step_slot::StepSlot;
 
 /// Context for pysa data extraction during the Solutions step.
 pub(crate) struct PysaContext<'a> {
@@ -290,24 +291,22 @@ impl ReadToken<'_> {
 
 /// Lock-free storage for step computation results.
 ///
-/// Each slot is an `ArcSwapOption`. Only the holder of the module's computing flag computes and
-/// cleans, through a [`StepsWriter`]: a step's slot is filled once, and `current_step` is
+/// Each step's data is in a [`StepSlot`]. Only the holder of the module's computing flag computes
+/// and cleans, through a [`StepsWriter`]: a step's slot is filled once, and `current_step` is
 /// release-stored after it, so a reader that sees `current_step >= X` sees the data of step X.
-/// Slots are emptied in two ways: a clean resets the module for rebuilding while it is not
-/// checked in the current epoch, and an eviction ([`StepsMut::evict_ast`],
-/// [`StepsMut::evict_answers`]) drops the Ast or the Answers once the module is checked and the
-/// steps that read them are computed. Reads and evictions take a [`ReadToken`] for the current
-/// epoch.
 ///
-/// The slots are private so every borrowed read goes through [`StepSlot::with`],
-/// which holds the debt-bearing ArcSwap guard only while its callback runs, so
-/// no guard outlives a borrow of the slot. This invariant lets [`StepSlot::into_inner`] skip the debt
-/// handoff. Do not make these fields public.
+/// Slots are emptied in two ways. A clean resets the module for rebuilding, while it is not
+/// checked in the current epoch, so a reader that has seen the module checked in its token's
+/// epoch reads without coordination. An eviction ([`StepsMut::evict_ast`],
+/// [`StepsMut::evict_answers`]) drops the Ast or the Answers of a checked module, from any thread
+/// with a token; those values are published as evictable, and their readers announce themselves
+/// to the module's [`Reclaim`], which frees evicted values only once no reader can hold them.
 #[derive(Debug)]
 pub(crate) struct StepsMut {
     /// The epoch the module was last cleaned in.
     checked: AtomicEpoch,
     current_step: AtomicStep,
+    reclaim: Reclaim,
     load: StepSlot<Load>,
     ast: StepSlot<ParsedModule>,
     exports: StepSlot<Exports>,
@@ -321,11 +320,14 @@ impl StepsMut {
         Self {
             checked: AtomicEpoch::new(checked),
             current_step: AtomicStep::new(steps.last_step),
-            load: StepSlot::new(steps.load.dupe()),
-            ast: StepSlot::new(steps.ast.dupe()),
-            exports: StepSlot::new(steps.exports.dupe()),
-            answers: StepSlot::new(steps.answers.dupe()),
-            solutions: StepSlot::new(steps.solutions.dupe()),
+            reclaim: Reclaim::default(),
+            // The Ast and the Answers of a committed module can be evicted when it reaches a later
+            // step in this transaction.
+            load: StepSlot::new(steps.load.dupe(), false),
+            ast: StepSlot::new(steps.ast.dupe(), true),
+            exports: StepSlot::new(steps.exports.dupe(), false),
+            answers: StepSlot::new(steps.answers.dupe(), true),
+            solutions: StepSlot::new(steps.solutions.dupe(), false),
         }
     }
 
@@ -382,45 +384,74 @@ impl StepsMut {
         self.current_step.load()
     }
 
-    pub(crate) fn line_count(&self, _token: ReadToken<'_>) -> usize {
-        self.load
-            .with(|load| load.map_or(0, |load| load.module_info.line_count()))
+    /// Whether reads with `token` can skip announcing themselves for values that are not
+    /// evictable.
+    ///
+    /// Only `StepsWriter::reset_for_rebuild` and `StepsWriter::store_load` remove values other
+    /// than by eviction. They require the module not to be checked in their token's epoch, and
+    /// the clean that calls them marks it checked only when they are done. So once the module is
+    /// checked in `token.now`, which does not change while the token lives, nothing removes a
+    /// value other than by eviction.
+    fn stable(&self, token: ReadToken<'_>) -> bool {
+        self.is_checked(token.now)
     }
 
-    pub(crate) fn get_load(&self, _token: ReadToken<'_>) -> Option<Arc<Load>> {
-        self.load.clone_arc()
+    fn read<T: Send + Sync + 'static, R>(
+        &self,
+        slot: &StepSlot<T>,
+        token: ReadToken<'_>,
+        f: impl FnOnce(Option<&T>) -> R,
+    ) -> R {
+        // SAFETY: every removal and eviction of the steps retires to `self.reclaim`; for
+        // `stable`, see `StepsMut::stable`.
+        unsafe { slot.with(self.stable(token), &self.reclaim, f) }
     }
 
-    pub(crate) fn get_ast(&self, _token: ReadToken<'_>) -> Option<Arc<ParsedModule>> {
-        self.ast.clone_arc()
+    pub(crate) fn line_count(&self, token: ReadToken<'_>) -> usize {
+        self.read(&self.load, token, |load| {
+            load.map_or(0, |load| load.module_info.line_count())
+        })
     }
 
-    pub(crate) fn get_exports(&self, _token: ReadToken<'_>) -> Option<Arc<Exports>> {
-        self.exports.clone_arc()
+    pub(crate) fn get_load(&self, token: ReadToken<'_>) -> Option<Arc<Load>> {
+        // SAFETY: as in `StepsMut::read`.
+        unsafe { self.load.get(self.stable(token), &self.reclaim) }
     }
 
-    pub(crate) fn get_answers(&self, _token: ReadToken<'_>) -> Option<Arc<Answers>> {
-        self.answers.clone_arc()
+    pub(crate) fn get_ast(&self, token: ReadToken<'_>) -> Option<Arc<ParsedModule>> {
+        // SAFETY: as in `StepsMut::read`.
+        unsafe { self.ast.get(self.stable(token), &self.reclaim) }
     }
 
-    pub(crate) fn get_solutions(&self, _token: ReadToken<'_>) -> Option<Arc<Solutions>> {
-        self.solutions.clone_arc()
+    pub(crate) fn get_exports(&self, token: ReadToken<'_>) -> Option<Arc<Exports>> {
+        // SAFETY: as in `StepsMut::read`.
+        unsafe { self.exports.get(self.stable(token), &self.reclaim) }
+    }
+
+    pub(crate) fn get_answers(&self, token: ReadToken<'_>) -> Option<Arc<Answers>> {
+        // SAFETY: as in `StepsMut::read`.
+        unsafe { self.answers.get(self.stable(token), &self.reclaim) }
+    }
+
+    pub(crate) fn get_solutions(&self, token: ReadToken<'_>) -> Option<Arc<Solutions>> {
+        // SAFETY: as in `StepsMut::read`.
+        unsafe { self.solutions.get(self.stable(token), &self.reclaim) }
     }
 
     pub(crate) fn with_answers<R>(
         &self,
-        _token: ReadToken<'_>,
+        token: ReadToken<'_>,
         f: impl for<'a> FnOnce(Option<&'a Answers>) -> R,
     ) -> R {
-        self.answers.with(f)
+        self.read(&self.answers, token, f)
     }
 
     pub(crate) fn with_solutions<R>(
         &self,
-        _token: ReadToken<'_>,
+        token: ReadToken<'_>,
         f: impl for<'a> FnOnce(Option<&'a Solutions>) -> R,
     ) -> R {
-        self.solutions.with(f)
+        self.read(&self.solutions, token, f)
     }
 
     /// Check that the module is checked in `token`'s epoch and has completed `step`, the last
@@ -441,27 +472,36 @@ impl StepsMut {
     /// Evict the Ast, once the Answers are computed. Any thread with a token may evict.
     pub(crate) fn evict_ast(&self, token: ReadToken<'_>) {
         self.assert_evictable(token, Step::Answers);
-        self.ast.store(None);
+        // SAFETY: every read of the steps counts itself in `self.reclaim`, and by
+        // `assert_evictable` no clean, and so no removal, runs while the token lives.
+        drop(unsafe { self.ast.evict(&self.reclaim) });
     }
 
     /// Evict the Answers, once the Solutions are computed. Any thread with a token may evict.
     pub(crate) fn evict_answers(&self, token: ReadToken<'_>) {
         self.assert_evictable(token, Step::Solutions);
-        self.answers.store(None);
+        // SAFETY: as in `StepsMut::evict_ast`.
+        drop(unsafe { self.answers.evict(&self.reclaim) });
     }
 
-    /// Consume and produce frozen `Steps` without ArcSwap's debt handoff.
-    ///
-    /// Every borrowed read is callback-scoped by [`StepSlot::with`], so all
-    /// debt-bearing guards have been dropped before `self` can be consumed.
+    /// Consume and produce frozen `Steps`.
     pub(crate) fn take_and_freeze(self) -> Steps {
+        let Self {
+            current_step,
+            load,
+            ast,
+            exports,
+            answers,
+            solutions,
+            ..
+        } = self;
         Steps {
-            last_step: self.current_step.load(),
-            load: self.load.into_inner(),
-            ast: self.ast.into_inner(),
-            exports: self.exports.into_inner(),
-            answers: self.answers.into_inner(),
-            solutions: self.solutions.into_inner(),
+            last_step: current_step.load(),
+            load: load.into_inner(),
+            ast: ast.into_inner(),
+            exports: exports.into_inner(),
+            answers: answers.into_inner(),
+            solutions: solutions.into_inner(),
         }
     }
 }
@@ -471,62 +511,72 @@ impl StepsMut {
 pub(crate) struct StepsWriter<'a>(&'a StepsMut);
 
 impl StepsWriter<'_> {
+    /// The value in `slot`, read without counting the read in `reclaim`.
+    ///
+    /// # Safety
+    /// No other thread empties `slot` while this runs. That holds for the Load and the Exports,
+    /// which only a clean empties, and the writer is the only thread that cleans. It holds for the
+    /// Ast and the Answers only while the module is not checked in the current epoch, or has not
+    /// yet computed the step after which they can be evicted (`Step::Answers` and
+    /// `Step::Solutions`), because then `StepsMut::assert_evictable` refuses to evict them.
+    unsafe fn get<T: Send + Sync + 'static>(&self, slot: &StepSlot<T>) -> Option<Arc<T>> {
+        // SAFETY: by the caller, only the writer removes the value, and not while it reads.
+        unsafe { slot.get_exclusive() }
+    }
+
     pub(crate) fn get_load(&self) -> Option<Arc<Load>> {
-        self.0.load.clone_arc()
+        // SAFETY: only a clean empties the Load.
+        unsafe { self.get(&self.0.load) }
     }
 
     pub(crate) fn get_exports(&self) -> Option<Arc<Exports>> {
-        self.0.exports.clone_arc()
+        // SAFETY: only a clean empties the Exports.
+        unsafe { self.get(&self.0.exports) }
     }
 
-    /// Fill the empty `slot`.
-    fn publish<T>(slot: &StepSlot<T>, value: Arc<T>) {
-        assert!(slot.is_none(), "a step slot is filled only when empty");
-        slot.store(Some(value));
-    }
-
-    /// Compute a step and publish it.
+    /// Compute a step and publish it. `evictable` says whether its data may be evicted while
+    /// the module is checked; only the Ast and the Answers are.
     pub(crate) fn compute<Lookup: LookupExport + LookupAnswer>(
         &self,
         step: Step,
         ctx: &Context<Lookup>,
+        evictable: bool,
     ) {
         let steps = self.0;
         let load = || {
-            steps
-                .load
-                .clone_arc()
+            self.get_load()
                 .expect("load must exist after the Load step")
         };
+        // Only for the Exports and the Answers steps.
         let ast = || {
-            steps
-                .ast
-                .clone_arc()
-                .expect("parsed module must exist after the AST step")
+            // SAFETY: the Answers are not computed yet, so nothing evicts the Ast.
+            unsafe { self.get(&steps.ast) }.expect("parsed module must exist after the AST step")
         };
         match step {
-            Step::Load => Self::publish(&steps.load, Step::step_load(ctx)),
-            Step::Ast => Self::publish(&steps.ast, Step::step_ast(ctx, load())),
-            Step::Exports => Self::publish(&steps.exports, Step::step_exports(ctx, load(), ast())),
+            Step::Load => steps.load.publish(Step::step_load(ctx), false),
+            Step::Ast => steps.ast.publish(Step::step_ast(ctx, load()), evictable),
+            Step::Exports => steps
+                .exports
+                .publish(Step::step_exports(ctx, load(), ast()), false),
             Step::Answers => {
-                let exports = steps
-                    .exports
-                    .clone_arc()
+                let exports = self
+                    .get_exports()
                     .expect("exports must exist after the Exports step");
-                Self::publish(
-                    &steps.answers,
-                    Step::step_answers(ctx, load(), ast(), exports),
-                )
+                steps
+                    .answers
+                    .publish(Step::step_answers(ctx, load(), ast(), exports), evictable)
             }
             Step::Solutions => {
-                let answers = steps
-                    .answers
-                    .clone_arc()
+                // SAFETY: the Solutions are not computed yet, so nothing evicts the Answers.
+                let answers = unsafe { self.get(&steps.answers) }
                     .expect("answers must exist after the Answers step");
-                Self::publish(
-                    &steps.solutions,
-                    Step::step_solutions(ctx, load(), steps.ast.clone_arc(), answers),
-                )
+                // The Answers are computed, so another thread may be evicting the Ast, and this
+                // read counts itself in `reclaim`.
+                // SAFETY: a read that does not claim `stable` has no precondition.
+                let ast = unsafe { steps.ast.get(false, &steps.reclaim) };
+                steps
+                    .solutions
+                    .publish(Step::step_solutions(ctx, load(), ast, answers), false)
             }
         }
         // Release-store current_step: readers seeing this value are guaranteed
@@ -534,8 +584,8 @@ impl StepsWriter<'_> {
         steps.current_step.store_completed(step);
     }
 
-    /// The module is cleaned for `token`'s epoch. Release-stores `checked`, so a reader that
-    /// acquire-loads it sees every write before this.
+    /// The module is cleaned for `token`'s epoch: what is left of its steps is readable without
+    /// coordination until the epoch ends.
     pub(crate) fn set_checked(&self, token: ReadToken<'_>) {
         self.0.checked.store(token.now);
     }
@@ -546,13 +596,16 @@ impl StepsWriter<'_> {
             !self.0.is_checked(token.now),
             "a module is reset only before it is checked in the current epoch"
         );
-        self.0.load.store(load);
+        // SAFETY: every read of the steps counts itself in `reclaim`, and the module is not checked
+        // in the current epoch, so no read claims `stable`.
+        drop(unsafe { self.0.load.remove(&self.0.reclaim) });
+        if let Some(load) = load {
+            self.0.load.publish(load, false);
+        }
     }
 
     /// Reset steps for recomputation. Optionally clears AST, always clears
     /// exports/answers/solutions (returning them as `OldData` for later diffing).
-    /// Uses relaxed ordering — caller is responsible for a subsequent release-store
-    /// on `checked` to make these writes visible.
     pub(crate) fn reset_for_rebuild(
         &self,
         token: ReadToken<'_>,
@@ -564,15 +617,20 @@ impl StepsWriter<'_> {
             !steps.is_checked(token.now),
             "a module is reset only before it is checked in the current epoch"
         );
-        if clear_ast {
-            steps.ast.store(None);
+        // SAFETY: as in `StepsWriter::store_load`.
+        unsafe {
+            if clear_ast {
+                drop(steps.ast.remove(&steps.reclaim));
+            }
+            old.exports = steps.exports.remove(&steps.reclaim);
+            old.answers = steps.answers.remove(&steps.reclaim);
+            old.solutions = steps.solutions.remove(&steps.reclaim);
         }
-        old.exports = steps.exports.swap(None);
-        old.answers = steps.answers.swap(None);
-        old.solutions = steps.solutions.swap(None);
-        let new_last_step = if steps.ast.is_some() {
+        // SAFETY: the module is not checked in the current epoch, so nothing evicts the Ast.
+        let has_ast = unsafe { self.get(&steps.ast) }.is_some();
+        let new_last_step = if has_ast {
             Some(Step::Ast)
-        } else if steps.load.is_some() {
+        } else if self.get_load().is_some() {
             Some(Step::Load)
         } else {
             None

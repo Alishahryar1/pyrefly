@@ -54,7 +54,6 @@ annotate-snippets = "0.12.17"
 anstream = "1.0.1"
 anyhow = "1.0.105"
 append-only-vec = "0.1.10"
-arc-swap = { version = "1.9.4", features = ["weak"] }
 blake3 = { version = "=1.8.6", features = ["mmap", "rayon", "traits-preview"] }
 capnp = "0.28.3"
 clap = { version = "4.6.10", features = ["cargo", "derive", "env", "string", "unicode", "wrap_help"] }
@@ -85,6 +84,7 @@ pyrefly_derive = { path = "../crates/pyrefly_derive" }
 pyrefly_glean_schema = { path = "../crates/pyrefly_glean_schema" }
 pyrefly_graph = { path = "../crates/pyrefly_graph" }
 pyrefly_python = { path = "../crates/pyrefly_python" }
+pyrefly_step_slot = { path = "../crates/pyrefly_step_slot" }
 pyrefly_tsp_types = { path = "../crates/pyrefly_tsp_types" }
 pyrefly_types = { path = "../crates/pyrefly_types" }
 pyrefly_util = { path = "../crates/pyrefly_util" }

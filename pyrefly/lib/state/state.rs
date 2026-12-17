@@ -2241,12 +2241,20 @@ impl<'a> Transaction<'a> {
                 timing: Some(&self.timing),
             };
 
+            // The Ast and the Answers are published as evictable when this transaction will
+            // evict them below.
+            let evict_answers = !require.keep_answers() || self.data.evict_answers_after_scip_hook;
+            let evictable = match todo {
+                Step::Ast => !require.keep_ast(),
+                Step::Answers => evict_answers,
+                Step::Load | Step::Exports | Step::Solutions => false,
+            };
             // Compute the step. This stores the result and advances current_step,
             // then releases the computing flag and notifies waiting threads.
             // Post-compute work (diffing, invalidation, eviction) runs without
             // the flag held.
             let compute_start = Timer::start();
-            let post = guard.compute(&ctx);
+            let post = guard.compute(&ctx, evictable);
             let elapsed_ns = compute_start.elapsed().as_nanos() as u64;
             let (ns_counter, count_counter) = match todo {
                 Step::Load => (&self.timing.step_load_ns, &self.timing.step_load_count),
@@ -2356,7 +2364,7 @@ impl<'a> Transaction<'a> {
                 if let Some(hook) = &self.data.solutions_hook {
                     hook(&module_data.handle, self);
                 }
-                if !require.keep_answers() || self.data.evict_answers_after_scip_hook {
+                if evict_answers {
                     // From now on we can use the solutions directly, so evict the answers.
                     post.evict_answers(self.read_token());
                 }
@@ -3488,7 +3496,7 @@ impl<'a> Transaction<'a> {
             };
             while let Some(step) = alt.next_step() {
                 let start = Instant::now();
-                alt.writer_mut().compute(step, &ctx);
+                alt.writer_mut().compute(step, &ctx, false);
                 write(&step, start)?;
                 if step == Step::Exports {
                     let start = Instant::now();
