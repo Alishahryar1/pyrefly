@@ -14,7 +14,6 @@ use dupe::Dupe;
 use pyrefly_util::arc_id::ArcId;
 use pyrefly_util::lined_buffer::DisplayPos;
 use pyrefly_util::lined_buffer::DisplayRange;
-use pyrefly_util::lined_buffer::LineNumber;
 use pyrefly_util::lined_buffer::LinedBuffer;
 use ruff_notebook::Notebook;
 use ruff_python_ast::PySourceType;
@@ -207,11 +206,6 @@ impl Module {
         self.0.key
     }
 
-    /// The strongest suppression effect of any comment on a line the diagnostic
-    /// spans. A diagnostic that covers several physical lines, such as a
-    /// multi-line call, is suppressed by a comment on any of them; the
-    /// unused-ignore accounting counts every spanned line as covered, so the two
-    /// agree on which comments are doing work.
     pub fn suppression_effect(
         &self,
         source_range: &DisplayRange,
@@ -219,22 +213,12 @@ impl Module {
         enabled_ignores: &SmallSet<Tool>,
         type_ignore_unknown_tag_behavior: TypeIgnoreUnknownTagBehavior,
     ) -> SuppressionEffect {
-        let ignore = self.ignore();
-        let mut effect = SuppressionEffect::None;
-        for line in source_range.start.line_within_file().to_zero_indexed()
-            ..=source_range.end.line_within_file().to_zero_indexed()
-        {
-            effect = effect.max(ignore.suppression_effect(
-                LineNumber::from_zero_indexed(line),
-                error_kind,
-                enabled_ignores,
-                type_ignore_unknown_tag_behavior,
-            ));
-            if effect == SuppressionEffect::Suppress {
-                break;
-            }
-        }
-        effect
+        self.ignore().suppression_effect(
+            source_range.start.line_within_file(),
+            error_kind,
+            enabled_ignores,
+            type_ignore_unknown_tag_behavior,
+        )
     }
 
     /// Initialize suppressions from the tokens produced by the canonical parse.

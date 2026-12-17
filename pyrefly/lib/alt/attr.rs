@@ -656,21 +656,6 @@ impl ClassBase {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct AttributeAccessRange {
-    pub(crate) expression: TextRange,
-    pub(crate) missing_member: Option<TextRange>,
-}
-
-impl From<TextRange> for AttributeAccessRange {
-    fn from(expression: TextRange) -> Self {
-        Self {
-            expression,
-            missing_member: None,
-        }
-    }
-}
-
 impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Compute the get (i.e. read) type of an attribute. If the attribute cannot be found or read,
     /// error and return `Any`. Use this to infer the type of a direct attribute fetch.
@@ -678,16 +663,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         &self,
         base: &Type,
         attr_name: &Name,
-        range: impl Into<AttributeAccessRange>,
+        range: TextRange,
         errors: &ErrorCollector,
         error_kind: ErrorKind,
         context: Option<&dyn Fn() -> ErrorContext>,
         todo_ctx: &str,
     ) -> Type {
-        let AttributeAccessRange {
-            expression: range,
-            missing_member,
-        } = range.into();
         let attr_base = self.as_attribute_base(base.clone());
         let lookup_result = attr_base.clone().map_or_else(
             || LookupResult::internal_error(InternalError::AttributeBaseUndefined(base.clone())),
@@ -763,19 +744,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             {
                 details.push(format!("Did you mean `{suggestion}`?"));
             }
-            let diagnostic_range = match missing_member {
-                Some(member) if kind == ErrorKind::MissingAttribute => {
-                    let display = self.module().display_range(range);
-                    if display.start.line_within_file() != display.end.line_within_file() {
-                        member
-                    } else {
-                        range
-                    }
-                }
-                _ => range,
-            };
             let mut builder = errors
-                .error_builder(diagnostic_range, kind, header)
+                .error_builder(range, kind, header)
                 .with_details(details)
                 .with_context(self, context);
             if can_narrow_none {

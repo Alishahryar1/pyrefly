@@ -84,7 +84,6 @@ use ruff_python_ast::Expr;
 use ruff_python_ast::ExprAttribute;
 use ruff_python_ast::ExprBinOp;
 use ruff_python_ast::ExprCall;
-use ruff_python_ast::ExprContext;
 use ruff_python_ast::ExprGenerator;
 use ruff_python_ast::ExprList;
 use ruff_python_ast::ExprName;
@@ -114,7 +113,6 @@ use crate::alt::answers::LookupAnswer;
 use crate::alt::answers::TraceSideEffects;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::answers_solver::TypeCheckOptions;
-use crate::alt::attr::AttributeAccessRange;
 use crate::alt::call::CallStyle;
 use crate::alt::callable::CallArg;
 use crate::alt::class::typed_dict::TypedDictHint;
@@ -3268,7 +3266,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         &self,
         base: &Type,
         attr_name: &Name,
-        range: impl Into<AttributeAccessRange>,
+        range: TextRange,
         errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
     ) -> Type {
@@ -3303,13 +3301,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
         self.check_private_module_attribute_access(base.ty(), &x.attr, errors);
         let attr_errors = self.error_collector();
-        let range = AttributeAccessRange {
-            expression: x.range,
-            // Augmented assignment checks both the read and the write of its target.
-            // They must use the same range for the shared error to deduplicate.
-            missing_member: (x.ctx == ExprContext::Load).then_some(x.attr.range),
-        };
-        let result = self.attr_infer(base, &x.attr.id, range, &attr_errors, None);
+        let result = self.attr_infer(base, &x.attr.id, x.range, &attr_errors, None);
         // An error `Any` is reported where it arises, not at every access it flows through: a
         // failed access, such as a missing attribute, is itself the cause. Reading a base that is
         // already an error `Any`, or a narrowed facet that stands in for a missing attribute, only
@@ -3369,11 +3361,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         &self,
         base: &TypeInfo,
         attr_name: &Name,
-        range: impl Into<AttributeAccessRange>,
+        range: TextRange,
         errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
     ) -> TypeInfo {
-        let range: AttributeAccessRange = range.into();
         TypeInfo::at_facet(base, &FacetKind::Attribute(attr_name.clone()), || {
             self.attr_infer_for_type(base.ty(), attr_name, range, errors, context)
         })
