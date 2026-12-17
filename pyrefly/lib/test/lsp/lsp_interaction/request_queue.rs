@@ -111,7 +111,7 @@ fn test_request_between_open_and_close_sees_open_contents() {
     interaction.shutdown().unwrap();
 }
 
-// bug = "A request whose parameters fail to parse is never answered."
+/// A request whose parameters fail to parse is answered with `InvalidParams`.
 #[test]
 fn test_malformed_request_params_get_a_response() {
     let (interaction, _scope_uri, _root) = basic_interaction();
@@ -119,28 +119,22 @@ fn test_malformed_request_params_get_a_response() {
         .initialize(InitializeSettings::default())
         .unwrap();
 
-    interaction.client.did_open("foo.py");
-    let malformed = RequestId::from("malformed".to_owned());
-    interaction.client.send_message(Message::Request(Request {
-        id: malformed.clone(),
-        method: "pyrefly/textDocument/docstringRanges".to_owned(),
-        params: json!({"foo": 1}),
-        activity_key: None,
-    }));
-    let hover = interaction.client.hover("foo.py", 8, 2);
-
-    // The server answers requests in order, so a response to the malformed request
-    // would arrive before the hover response.
-    let hover_id = hover.id().clone();
-    let malformed_answered = interaction
-        .client
-        .expect_message("hover response", |msg| match msg {
-            Message::Response(x) if x.id == malformed => Some(Ok(true)),
-            Message::Response(x) if x.id == hover_id => Some(Ok(false)),
-            _ => None,
-        })
-        .unwrap();
-    assert!(!malformed_answered);
+    for method in [
+        "pyrefly/textDocument/docstringRanges",
+        "pyrefly/textDocument/typeErrorDisplayStatus",
+    ] {
+        let id = RequestId::from(method.to_owned());
+        interaction.client.send_message(Message::Request(Request {
+            id: id.clone(),
+            method: method.to_owned(),
+            params: json!({"foo": 1}),
+            activity_key: None,
+        }));
+        interaction
+            .client
+            .expect_response_error_code(id, ErrorCode::InvalidParams as i32)
+            .unwrap();
+    }
     interaction.shutdown().unwrap();
 }
 

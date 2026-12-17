@@ -1477,6 +1477,17 @@ impl lsp_types::Request for HoverRequestWithVerbosity {
         lsp_types::MessageDirection::ClientToServer;
 }
 
+enum DocstringRangesRequest {}
+
+impl lsp_types::Request for DocstringRangesRequest {
+    type Params = TextDocumentIdentifier;
+    type Result = Vec<Range>;
+    const METHOD: lsp_types::LspRequestMethod<'static> =
+        lsp_types::LspRequestMethod::Custom("pyrefly/textDocument/docstringRanges");
+    const MESSAGE_DIRECTION: lsp_types::MessageDirection =
+        lsp_types::MessageDirection::ClientToServer;
+}
+
 impl ServerCapabilitiesWithTypeHierarchy {
     pub(crate) fn set_experimental(&mut self, value: Value) {
         self.base.experimental = Some(value);
@@ -3000,17 +3011,23 @@ impl Server {
                             params, &x.id,
                         )
                     {
-                        self.send_response(new_response(
-                            x.id,
-                            Ok(WorkspaceSymbolResponse::SymbolInformationList(
-                                self.workspace_symbols(
-                                    &transaction,
-                                    &params.query,
-                                    telemetry,
-                                    telemetry_event,
-                                )?,
-                            )),
-                        ));
+                        let response = match self.workspace_symbols(
+                            &transaction,
+                            &params.query,
+                            telemetry,
+                            telemetry_event,
+                        ) {
+                            Ok(symbols) => new_response(
+                                x.id,
+                                Ok(WorkspaceSymbolResponse::SymbolInformationList(symbols)),
+                            ),
+                            Err(err) => {
+                                let message = format!("Request {} failed: {err:#}", x.id);
+                                warn!("{message}");
+                                Response::new_err(x.id, ErrorCode::InternalError as i32, message)
+                            }
+                        };
+                        self.send_response(response);
                     }
                 } else if let Some(params) = as_request::<DocumentDiagnosticRequest>(&x) {
                     if let Some(params) = self
@@ -3188,35 +3205,45 @@ impl Server {
                         self.send_response(new_response(x.id, Ok(None::<()>)));
                         telemetry_event.set_empty_response_reason(reason);
                     }
-                } else if &x.method == "pyrefly/textDocument/docstringRanges" {
-                    let text_document: TextDocumentIdentifier = serde_json::from_value(x.params)?;
-                    let ranges = self
-                        .docstring_ranges(&transaction, &text_document)
-                        .unwrap_or_default();
-                    self.send_response(new_response(x.id, Ok(ranges)));
-                } else if x.method == TypeErrorDisplayStatusRequest::METHOD.as_str() {
-                    let text_document: TextDocumentIdentifier = serde_json::from_value(x.params)?;
-                    let response = if let Some(path) =
-                        self.path_for_uri_or_notebook_cell(&text_document.uri)
+                } else if let Some(params) = as_request::<DocstringRangesRequest>(&x) {
+                    if let Some(text_document) = self
+                        .extract_request_params_or_send_err_response::<DocstringRangesRequest>(
+                            params, &x.id,
+                        )
                     {
-                        self.type_error_display_status_response(path.as_path())
-                    } else {
-                        // No file — fall back to NoConfigFile in whatever
-                        // shape the client requested.
-                        match self.type_error_display_status_version {
-                            TypeErrorDisplayStatusVersion::V1 => {
-                                TypeErrorDisplayStatusResponse::V1(
-                                    TypeErrorDisplayStatus::NoConfigFile,
-                                )
+                        let ranges = self
+                            .docstring_ranges(&transaction, &text_document)
+                            .unwrap_or_default();
+                        self.send_response(new_response(x.id, Ok(ranges)));
+                    }
+                } else if let Some(params) = as_request::<TypeErrorDisplayStatusRequest>(&x) {
+                    if let Some(text_document) = self
+                        .extract_request_params_or_send_err_response::<TypeErrorDisplayStatusRequest>(
+                            params, &x.id,
+                        )
+                    {
+                        let response = if let Some(path) =
+                            self.path_for_uri_or_notebook_cell(&text_document.uri)
+                        {
+                            self.type_error_display_status_response(path.as_path())
+                        } else {
+                            // No file — fall back to NoConfigFile in whatever
+                            // shape the client requested.
+                            match self.type_error_display_status_version {
+                                TypeErrorDisplayStatusVersion::V1 => {
+                                    TypeErrorDisplayStatusResponse::V1(
+                                        TypeErrorDisplayStatus::NoConfigFile,
+                                    )
+                                }
+                                TypeErrorDisplayStatusVersion::V2 => {
+                                    TypeErrorDisplayStatusResponse::V2(default_v2_response(
+                                        self.server_version.clone(),
+                                    ))
+                                }
                             }
-                            TypeErrorDisplayStatusVersion::V2 => {
-                                TypeErrorDisplayStatusResponse::V2(default_v2_response(
-                                    self.server_version.clone(),
-                                ))
-                            }
-                        }
-                    };
-                    self.send_response(new_response(x.id, Ok(response)));
+                        };
+                        self.send_response(new_response(x.id, Ok(response)));
+                    }
                 } else if &x.method == "testing/doNotCommitNextRecheck" {
                     self.do_not_commit_recheck.store(true, Ordering::SeqCst);
                     info!("Set do_not_commit_recheck flag to true");

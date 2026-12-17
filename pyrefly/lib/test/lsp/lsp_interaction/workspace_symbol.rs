@@ -5,14 +5,23 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::anyhow;
+use lsp_server::ErrorCode;
+use lsp_types::Range;
+use lsp_types::SymbolInformation;
 use lsp_types::SymbolKind;
 use lsp_types::Uri;
 use lsp_types::WorkspaceSymbolResponse;
 use pyrefly_lsp_test::IndexingMode;
 use pyrefly_lsp_test::LspArgs;
+use pyrefly_lsp_test::object_model::ExternalProvider;
 use pyrefly_lsp_test::object_model::InitializeSettings;
 use pyrefly_lsp_test::object_model::LspInteraction;
 use pyrefly_lsp_test::object_model::LspInteractionArgs;
+use pyrefly_util::telemetry::SubTaskTelemetry;
 use serde_json::json;
 
 use crate::test::util::get_test_files_root;
@@ -479,6 +488,58 @@ fn test_workspace_symbol_root_kinds() {
             })
             .unwrap();
     }
+
+    interaction.shutdown().unwrap();
+}
+
+/// An external symbol index that always fails.
+struct FailingProvider;
+
+impl ExternalProvider for FailingProvider {
+    fn find_references(
+        &self,
+        _qualified_name: &str,
+        _source_uri: &Uri,
+        _timeout: Duration,
+        _telemetry: Option<SubTaskTelemetry>,
+    ) -> anyhow::Result<Vec<(Uri, Vec<Range>)>> {
+        Ok(Vec::new())
+    }
+
+    fn workspace_symbols(
+        &self,
+        _query: &str,
+        _workspace_uri: &Uri,
+        _timeout: Duration,
+        _telemetry: Option<SubTaskTelemetry>,
+    ) -> anyhow::Result<Vec<SymbolInformation>> {
+        Err(anyhow!("index unavailable"))
+    }
+}
+
+/// A failing external index still produces a response, so the client is not left waiting.
+#[test]
+fn test_workspace_symbol_external_failure_gets_a_response() {
+    let root = get_test_files_root();
+    let root_path = root.path().join("tests_requiring_config");
+    let scope_uri = Uri::from_file_path(root_path.clone()).unwrap();
+    let mut interaction = LspInteraction::new_with_external_references(
+        LspInteractionArgs::default(),
+        Arc::new(FailingProvider),
+    );
+    interaction.set_root(root_path);
+    interaction
+        .initialize(InitializeSettings {
+            workspace_folders: Some(vec![("test".to_owned(), scope_uri)]),
+            ..Default::default()
+        })
+        .unwrap();
+
+    interaction
+        .client
+        .send_workspace_symbol("foo")
+        .expect_response_error_code(ErrorCode::InternalError as i32)
+        .unwrap();
 
     interaction.shutdown().unwrap();
 }
