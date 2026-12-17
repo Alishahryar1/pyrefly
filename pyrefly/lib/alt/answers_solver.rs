@@ -12,6 +12,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::btree_map::Entry as BTreeEntry;
+use std::collections::hash_map::Entry as HashMapEntry;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
@@ -495,6 +496,8 @@ pub(crate) struct CalcStack {
     stack: RefCell<Vec<CalcId>>,
     scc_stack: RefCell<Vec<Scc>>,
     /// Reverse lookup of `stack`, to enable O(1) access for a given CalcId.
+    /// Holds exactly the CalcIds on `stack`, each with all its positions,
+    /// oldest first.
     position_of: RefCell<FxHashMap<CalcId, Vec1<usize>>>,
     /// The SCC (if any) that completed during `on_calculation_finished` but
     /// hasn't been committed yet. Taken by `get_idx` after each frame completes.
@@ -610,11 +613,7 @@ impl CalcStack {
             action: BindingAction::Calculate,
         };
 
-        self.position_of
-            .borrow_mut()
-            .entry(current.dupe())
-            .and_modify(|positions| positions.push(position))
-            .or_insert_with(|| Vec1::new(position));
+        let previous_position = self.record_position(current.dupe(), position);
 
         // Membership check: if the target is a member of any SCC, its node
         // state in the top SCC determines the action. A member of a *non-top*
@@ -669,23 +668,40 @@ impl CalcStack {
         }
 
         // At this point, the node is not a known member of any SCC. But it
-        // may still *become* one. If this push itself closes a cycle,
-        // `current_cycle` below triggers immediate SCC creation. Otherwise,
-        // a dependency chain explored during `K::solve` can still cycle back
-        // and create an SCC that includes this node before computation returns.
+        // may still *become* one. If this push itself closes a cycle, we
+        // create an SCC immediately below. Otherwise, a dependency chain
+        // explored during `K::solve` can still cycle back and create an SCC
+        // that includes this node before computation returns.
         // Because of that, this node's "not in any SCC" status is only final
         // after computation finishes (see `is_scc_participant` in
         // `calculate_and_record_answer`).
         //
         // Check whether this push itself completes a cycle (i.e., this CalcId
         // already appears lower on the stack). If so, create a new SCC.
-        guard.action = if let Some(current_cycle) = self.current_cycle() {
-            self.on_scc_detected(current_cycle);
+        guard.action = if let Some(cycle_start) = previous_position {
+            self.on_scc_detected(self.cycle_above(cycle_start));
             BindingAction::NeedsColdPlaceholder
         } else {
             BindingAction::Calculate
         };
         guard
+    }
+
+    /// Record that `current` is at `position`, the top of `stack`, and return
+    /// the position of its previous occurrence, if any.
+    fn record_position(&self, current: CalcId, position: usize) -> Option<usize> {
+        match self.position_of.borrow_mut().entry(current) {
+            HashMapEntry::Vacant(entry) => {
+                entry.insert(Vec1::new(position));
+                None
+            }
+            HashMapEntry::Occupied(mut entry) => {
+                let positions = entry.get_mut();
+                let previous = *positions.last();
+                positions.push(position);
+                Some(previous)
+            }
+        }
     }
 
     /// Pop a binding frame from the raw binding-level CalcId stack.
@@ -694,12 +710,14 @@ impl CalcStack {
         let popped = self.stack.borrow_mut().pop();
         if let Some(ref calc_id) = popped {
             let mut position_of = self.position_of.borrow_mut();
-            if let Some(positions) = position_of.get_mut(calc_id) {
-                // Try to pop from Vec1 - if it fails (Size0Error), this was the last position
-                if positions.pop().is_err() {
-                    // Vec1 only has one element, so remove the entire entry
-                    position_of.remove(calc_id);
-                }
+            // Most CalcIds are on the stack once, so removing the entry and
+            // reinserting it for a repeated CalcId takes a single lookup in the
+            // common case.
+            let (key, mut positions) = position_of
+                .remove_entry(calc_id)
+                .expect("every CalcId on the stack has positions");
+            if positions.pop().is_ok() {
+                position_of.insert(key, positions);
             }
         }
         popped
@@ -730,11 +748,7 @@ impl CalcStack {
             stack.push(current.dupe());
             pos
         };
-        self.position_of
-            .borrow_mut()
-            .entry(current)
-            .and_modify(|positions| positions.push(position))
-            .or_insert_with(|| Vec1::new(position));
+        self.record_position(current, position);
     }
 
     pub(crate) fn peek(&self) -> Option<CalcId> {
@@ -772,21 +786,25 @@ impl CalcStack {
     ///   where the order of (module, idx) pairs is recency (so starting with current
     ///   module and idx, and ending with the oldest).
     pub(crate) fn current_cycle(&self) -> Option<Vec1<CalcId>> {
+        let cycle_start = {
+            let stack = self.stack.borrow();
+            let current = stack.last()?;
+            let position_of = self.position_of.borrow();
+            let positions = position_of
+                .get(current)
+                .expect("every CalcId on the stack has positions");
+            // The most recent *previous* occurrence, i.e. the second-to-last.
+            *positions.iter().rev().nth(1)?
+        };
+        Some(self.cycle_above(cycle_start))
+    }
+
+    /// The cycle closed by the top of the stack, whose previous occurrence is
+    /// at `cycle_start`: the entries above `cycle_start`, newest first.
+    fn cycle_above(&self, cycle_start: usize) -> Vec1<CalcId> {
         let stack = self.stack.borrow();
-        let current = stack.last()?;
-        let positions = self.position_of.borrow();
-        let target_positions = positions.get(current)?;
-        // If there are is now more than one position,we have encountered a cycle.
-        if target_positions.len() == 1 {
-            None
-        } else {
-            // The actual cycle is the set of nodes between the occurrence we just pushed
-            // and the most recent *previous* occurrence of this CalcId (i.e. the second-to-last)
-            let cycle_start = target_positions[target_positions.len() - 2];
-            let cycle_entries: Vec<CalcId> =
-                stack[cycle_start + 1..].iter().rev().duped().collect();
-            Vec1::try_from_vec(cycle_entries).ok()
-        }
+        Vec1::try_from_vec(stack[cycle_start + 1..].iter().rev().duped().collect())
+            .expect("the top of the stack is above its previous occurrence")
     }
 
     // SCC methods - these manage the scc_stack
@@ -5225,6 +5243,96 @@ mod scc_tests {
     fn test_current_cycle_empty_stack() {
         let calc_stack = CalcStack::new();
         assert!(calc_stack.current_cycle().is_none());
+    }
+
+    #[test]
+    fn test_current_cycle_repeated_target() {
+        // Stack [A, B, A, B, A]: the cycle closed by the newest A starts at the
+        // previous A (position 2), not at the oldest one.
+        let a = CalcId::for_test("m", 0);
+        let b = CalcId::for_test("m", 1);
+
+        let calc_stack = make_calc_stack(&[a.dupe(), b.dupe(), a.dupe(), b.dupe(), a.dupe()]);
+        assert_eq!(calc_stack.current_cycle(), Some(vec1![a.dupe(), b.dupe()]));
+
+        // [A, B, A, B]: the newest B closes the cycle that starts at the oldest B.
+        assert_eq!(calc_stack.pop(), Some(a.dupe()));
+        assert_eq!(calc_stack.current_cycle(), Some(vec1![b, a]));
+    }
+
+    #[test]
+    fn test_current_cycle_after_pops() {
+        // Stack [A, B, A, C, A], popped one entry at a time.
+        let a = CalcId::for_test("m", 0);
+        let b = CalcId::for_test("m", 1);
+        let c = CalcId::for_test("m", 2);
+        let calc_stack = make_calc_stack(&[a.dupe(), b.dupe(), a.dupe(), c.dupe(), a.dupe()]);
+        assert_eq!(calc_stack.current_cycle(), Some(vec1![a.dupe(), c.dupe()]));
+
+        // [A, B, A, C]: C is on the stack once.
+        assert_eq!(calc_stack.pop(), Some(a.dupe()));
+        assert!(calc_stack.current_cycle().is_none());
+
+        // [A, B, A]: the cycle starts at the oldest A again.
+        assert_eq!(calc_stack.pop(), Some(c.dupe()));
+        assert!(!calc_stack.position_of.borrow().contains_key(&c));
+        assert_eq!(calc_stack.current_cycle(), Some(vec1![a.dupe(), b.dupe()]));
+
+        // [A, B] and then [A]: each CalcId is on the stack once.
+        assert_eq!(calc_stack.pop(), Some(a.dupe()));
+        assert!(calc_stack.current_cycle().is_none());
+        assert_eq!(calc_stack.pop(), Some(b));
+        assert!(calc_stack.current_cycle().is_none());
+
+        assert_eq!(calc_stack.pop(), Some(a));
+        assert!(calc_stack.position_of.borrow().is_empty());
+        assert_eq!(calc_stack.pop(), None);
+    }
+
+    #[test]
+    fn test_current_cycle_reentry_after_pop() {
+        // Pushing B again after popping it is not a cycle.
+        let a = CalcId::for_test("m", 0);
+        let b = CalcId::for_test("m", 1);
+        let calc_stack = make_calc_stack(&[a.dupe(), b.dupe()]);
+        assert_eq!(calc_stack.pop(), Some(b.dupe()));
+        calc_stack.push_for_test(b.dupe());
+
+        assert!(calc_stack.current_cycle().is_none());
+        assert_eq!(calc_stack.position_of.borrow().len(), 2);
+    }
+
+    #[test]
+    fn test_push_detects_cycle_at_previous_occurrence() {
+        // On [A, B, A], pushing C is not a cycle. Pushing A again then closes
+        // the cycle [A, C] that starts at the previous A, so B is not a member.
+        let a = CalcId::for_test("m", 0);
+        let b = CalcId::for_test("m", 1);
+        let c = CalcId::for_test("m", 2);
+        let calc_stack = make_calc_stack(&[a.dupe(), b.dupe(), a.dupe()]);
+        let answer_scope = AnswerScope::new();
+
+        let frame_c = calc_stack.push(&answer_scope, &c);
+        assert!(matches!(frame_c.action(), BindingAction::Calculate));
+        assert!(calc_stack.sccs_is_empty());
+
+        let frame_a = calc_stack.push(&answer_scope, &a);
+        assert!(matches!(
+            frame_a.action(),
+            BindingAction::NeedsColdPlaceholder
+        ));
+        {
+            let scc_stack = calc_stack.borrow_scc_stack();
+            assert_eq!(scc_stack.len(), 1);
+            let scc = &scc_stack[0];
+            assert_eq!(scc.detected_at, a);
+            assert_eq!(scc.node_state.keys().collect::<Vec<_>>(), vec![&a, &c]);
+        }
+
+        drop(frame_a);
+        drop(frame_c);
+        assert_eq!(calc_stack.into_vec(), vec![a.dupe(), b.dupe(), a.dupe()]);
+        assert_eq!(calc_stack.current_cycle(), Some(vec1![a, b]));
     }
 
     #[test]
