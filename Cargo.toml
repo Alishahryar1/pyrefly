@@ -30,6 +30,7 @@ members = [
   "crates/pyrefly_graph",
   "crates/pyrefly_lsp_test",
   "crates/pyrefly_python",
+  "crates/pyrefly_step_slot",
   "crates/pyrefly_tsp_types",
   "crates/pyrefly_types",
   "crates/pyrefly_util",
@@ -46,4 +47,4 @@ repository = "https://github.com/pyrefly-org/pyrefly"
 dbg_macro = { level = "deny" }
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fbcode_build)"]}
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fbcode_build)", "cfg(loom)"]}
