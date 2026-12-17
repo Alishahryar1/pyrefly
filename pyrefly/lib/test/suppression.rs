@@ -524,6 +524,26 @@ Module docstring.
 "#,
 );
 
+testcase!(
+    bug = "An ignore inside a dead suite suppresses the whole region",
+    test_inner_line_ignore_in_dead_suite,
+    TestEnv::new().enable_inactive_code_error(),
+    r#"
+from typing import TYPE_CHECKING
+
+if not TYPE_CHECKING:
+    print(1)
+    print(2)  # pyrefly: ignore[inactive-code]
+    print(3)
+
+def f() -> None:
+    return
+    print(1)
+    print(2)  # pyrefly: ignore[unreachable]
+    print(3)
+"#,
+);
+
 // The closing line of a multi-line call or expression is part of the diagnostic's own
 // range, and is where a suppression comment naturally goes. mypy, pyright and ty all
 // honor it there.
