@@ -3229,6 +3229,41 @@ impl Scopes {
             .collect()
     }
 
+    /// `bound`, the paths through a test, continued after code that ran after the test whatever
+    /// it found and assigned `assigned`, such as a walrus target in the message of `prod_assert`.
+    /// The paths' narrows and entries of those names describe the values the test saw, so the
+    /// names keep the values that code gave them.
+    pub(crate) fn without_assigned(&self, bound: BoundTest, assigned: &[Name]) -> BoundTest {
+        let flow = &self.current().flow;
+        let ids: SmallSet<NameId> = assigned
+            .iter()
+            .filter_map(|name| flow.id(Hashed::new(name)))
+            .collect();
+        let without = |TestPath(path): TestPath| {
+            TestPath(match path {
+                PathChange::Narrows(mut ops) => {
+                    ops.0.retain(|name, _| !assigned.contains(name));
+                    PathChange::Narrows(ops)
+                }
+                PathChange::Delta(mut delta) => {
+                    delta.entries.retain(|(id, _)| !ids.contains(id));
+                    for name in assigned {
+                        delta.facts.excluded_none_pairs.invalidate(name);
+                        delta
+                            .facts
+                            .guarded_initializations
+                            .retain(|fact| fact.active || fact.guard != *name);
+                    }
+                    PathChange::Delta(delta)
+                }
+            })
+        };
+        BoundTest {
+            true_path: without(bound.true_path),
+            false_path: without(bound.false_path),
+        }
+    }
+
     /// Returns names that are implicit captures in the current scope:
     /// read in the body but not locally defined (not in static definitions).
     /// Parameters are excluded because they are in static definitions.
@@ -10311,6 +10346,25 @@ impl<'a> BindingsBuilder<'a> {
                 scope.write_path(delta);
                 scope.flow.facts.last_stmt_expr = last_stmt_expr;
             }
+        }
+    }
+
+    /// Continue the current path with the flow after a test whatever it found: the merge, at
+    /// `range`, of the paths `bound` through it. The paths through a single test only narrow it,
+    /// and its own reads and writes are on the current path already.
+    pub(crate) fn write_test_paths_merged(&mut self, bound: &BoundTest, range: TextRange) {
+        match (&bound.true_path.0, &bound.false_path.0) {
+            (PathChange::Narrows(_), PathChange::Narrows(_)) => {}
+            (PathChange::Delta(true_path), PathChange::Delta(false_path)) => {
+                self.start_fork(range);
+                for path in [true_path, false_path] {
+                    self.start_branch();
+                    self.scopes.current_mut().write_path(path.clone());
+                    self.finish_branch();
+                }
+                self.finish_exhaustive_fork();
+            }
+            _ => unreachable!("the paths through a test both narrow it or both are deltas"),
         }
     }
 

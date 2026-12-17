@@ -494,6 +494,50 @@ def test_and_message(x: str | None) -> None:
     "#,
 );
 
+// The arguments of a call are evaluated before it runs: unlike the message of an `assert`, the
+// message of `prod_assert` is evaluated whatever the test found.
+testcase!(
+    test_prod_assert_message_not_narrowed,
+    r#"
+from typing import assert_type, reveal_type
+def prod_assert(x: object, msg: str | None = None): ...
+
+def test_message(x: str | None) -> None:
+    prod_assert(x is not None, f"{assert_type(x, str | None)}")
+    assert_type(x, str)
+
+def test_walrus(f: str | None) -> None:
+    prod_assert((y := f) is not None and y != "", f"{assert_type(y, str | None)}")
+    assert_type(y, str)
+
+def test_walrus_after_short_circuit(c: bool, f: int) -> None:
+    prod_assert(c and (y := f) > 0, "the message")
+    assert_type(y, int)
+
+def test_walrus_after_short_circuit_in_message(c: bool, f: int) -> None:
+    prod_assert(c and (y := f) > 0, f"{y}")  # E: `y` may be uninitialized
+
+def test_walrus_in_message_rebinds_narrowed_name(x: str | None) -> None:
+    prod_assert(x is not None, (x := None))
+    assert_type(x, None)
+
+def test_walrus_in_message_rebinds_assigned_name(c: bool, msg: str) -> None:
+    prod_assert(c and (y := 1) > 0, (y := msg))
+    assert_type(y, str)
+
+def test_message_in_try(x: str | None) -> None:
+    try:
+        prod_assert(x is not None, "the message")
+    except AssertionError:
+        # Unlike `assert_type`, `reveal_type` fails if the handler is unreachable.
+        reveal_type(x)  # E: revealed type: None
+
+def test_assert_message(x: str | None) -> None:
+    assert x is not None, f"{assert_type(x, None)}"
+    assert_type(x, str)
+    "#,
+);
+
 testcase!(
     test_while_else,
     r#"

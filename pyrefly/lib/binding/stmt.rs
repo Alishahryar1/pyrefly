@@ -901,6 +901,15 @@ impl<'a> Visitor<'a> for FacetWrites {
     }
 }
 
+/// The message of an assertion, by when it is evaluated.
+enum AssertMessage {
+    /// `assert test, msg`: only where the test is false.
+    OnFailure(Expr),
+    /// `prod_assert(test, msg)`: an argument of the call, evaluated before the call whatever the
+    /// test found.
+    Always(Expr),
+}
+
 impl<'a> BindingsBuilder<'a> {
     /// Whether iterating this expression definitely performs at least one iteration.
     ///
@@ -938,7 +947,7 @@ impl<'a> BindingsBuilder<'a> {
         self.insert_binding_current(link, Binding::UsageLink(LinkedKey::Expect(idx)));
     }
 
-    fn assert(&mut self, assert_range: TextRange, mut test: Expr, msg: Option<Expr>) {
+    fn assert(&mut self, assert_range: TextRange, mut test: Expr, msg: Option<AssertMessage>) {
         let test_link = self.declare_current_idx(Key::UsageLink(test.range()));
         let bound = self.bind_test(&mut test, &mut Usage::Condition(test_link.idx()));
         let static_test = self.sys_info.evaluate_bool(&test);
@@ -948,24 +957,31 @@ impl<'a> BindingsBuilder<'a> {
         }
         let idx = self.insert_binding(KeyExpect::Bool(test.range()), BindingExpect::Assert(test));
         self.insert_binding_current(test_link, Binding::UsageLink(LinkedKey::Expect(idx)));
-        // The message is evaluated on the path on which the test is false, and a failing
-        // assertion raises there after it, unless the test is statically true. The assertion
-        // continues on the path on which the test is true.
+        // A message that is an argument of the call is evaluated after the test whatever it
+        // found, before the call checks it, so what the message assigns holds on both paths.
+        let (bound, msg_on_failure) = match msg {
+            Some(AssertMessage::OnFailure(msg_expr)) => (bound, Some(msg_expr)),
+            Some(AssertMessage::Always(msg_expr)) => {
+                self.write_test_paths_merged(&bound, assert_range);
+                let msg_start = self.scopes.checkpoint();
+                self.bind_assert_message(msg_expr);
+                let assigned = self.scopes.assigned_since(msg_start);
+                (self.scopes.without_assigned(bound, &assigned), None)
+            }
+            None => (bound, None),
+        };
+        // A message evaluated only on failure is evaluated on the path on which the test is
+        // false, and a failing assertion raises there after it, unless the test is statically
+        // true. The assertion continues on the path on which the test is true.
         let checkpoint = self.scopes.checkpoint();
-        let on_false_path = match msg {
-            Some(mut msg_expr) => {
+        let on_false_path = match msg_on_failure {
+            Some(msg_expr) => {
                 self.write_test_path(bound.false_path, NarrowUseLocation::Span(msg_expr.range()));
-                let mut msg = self.declare_current_idx(Key::UsageLink(msg_expr.range()));
-                self.ensure_expr(&mut msg_expr, msg.usage());
-                let idx = self.insert_binding(
-                    KeyExpect::TypeCheckExpr(msg_expr.range()),
-                    BindingExpect::TypeCheckExpr(msg_expr),
-                );
-                self.insert_binding_current(msg, Binding::UsageLink(LinkedKey::Expect(idx)));
+                self.bind_assert_message(msg_expr);
                 true
             }
-            // Without a message, the path on which the test is false is written only for the
-            // raise point, inside a `try` statement.
+            // Without such a message, the path on which the test is false is written only for
+            // the raise point, inside a `try` statement.
             None if static_test != Some(true) && self.scopes.in_raise_region() => {
                 self.write_test_path(bound.false_path, NarrowUseLocation::End(assert_range));
                 true
@@ -981,6 +997,16 @@ impl<'a> BindingsBuilder<'a> {
             self.scopes
                 .mark_flow_termination(TerminationKind::StaticTest);
         }
+    }
+
+    fn bind_assert_message(&mut self, mut msg_expr: Expr) {
+        let mut msg = self.declare_current_idx(Key::UsageLink(msg_expr.range()));
+        self.ensure_expr(&mut msg_expr, msg.usage());
+        let idx = self.insert_binding(
+            KeyExpect::TypeCheckExpr(msg_expr.range()),
+            BindingExpect::TypeCheckExpr(msg_expr),
+        );
+        self.insert_binding_current(msg, Binding::UsageLink(LinkedKey::Expect(idx)));
     }
 
     /// Handle a special import function call by synthesizing equivalent import bindings.
@@ -3160,7 +3186,11 @@ impl<'a> BindingsBuilder<'a> {
                 self.scopes.exit_try();
             }
             Stmt::Assert(x) => {
-                self.assert(x.range(), *x.test, x.msg.map(|m| *m));
+                self.assert(
+                    x.range(),
+                    *x.test,
+                    x.msg.map(|m| AssertMessage::OnFailure(*m)),
+                );
             }
             Stmt::Import(x) => {
                 for x in x.names {
@@ -3333,7 +3363,7 @@ impl<'a> BindingsBuilder<'a> {
                     unreachable!("args.len() can only be 1 or 2")
                 };
                 self.insert_binding(Key::StmtExpr(expr_range), Binding::None);
-                self.assert(call_range, test, msg);
+                self.assert(call_range, test, msg.map(AssertMessage::Always));
             }
             Stmt::Expr(mut x) => {
                 let mut current = self.declare_current_idx(Key::StmtExpr(x.value.range()));
