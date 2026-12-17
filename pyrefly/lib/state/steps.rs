@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
@@ -14,7 +15,6 @@ use dupe::Dupe;
 use dupe::OptionDupedExt;
 use enum_iterator::Sequence;
 use parse_display::Display;
-use paste::paste;
 use pyrefly_build::handle::Handle;
 use pyrefly_config::base::ClassDecoratorBehavior;
 use pyrefly_config::base::InferReturnTypes;
@@ -263,50 +263,41 @@ impl AtomicStep {
 // StepsMut — lock-free step data storage
 // ---------------------------------------------------------------------------
 
-/// For each step:
-///   1. Gets inputs from `StepsMut` fields via `clone_arc().unwrap()`
-///      (or `clone_arc()` for inputs suffixed with `?`, yielding `Option`)
-///   2. Calls `Step::step_$output(ctx, inputs...)`
-///   3. Stores the result via ArcSwap
-macro_rules! compute_step {
-    // Entry point: parse comma-separated inputs, then delegate to @exec.
-    ($steps:ident, $ctx:ident, $output:ident = $($rest:tt)*) => {{
-        compute_step!(@exec $steps, $ctx, $output, [] $($rest)*);
-    }};
-    // Base case: all inputs consumed, emit the step call.
-    (@exec $steps:ident, $ctx:ident, $output:ident, [$($input:ident)*]) => {{
-        let res = paste! { Step::[<step_ $output>] }($ctx, $($input,)*);
-        $steps.$output.store(Some(res));
-    }};
-    // Optional input (name?): load as Option (no unwrap).
-    (@exec $steps:ident, $ctx:ident, $output:ident, [$($acc:ident)*] $input:ident ? $(, $($rest:tt)*)?) => {{
-        let $input = $steps.$input.clone_arc();
-        compute_step!(@exec $steps, $ctx, $output, [$($acc)* $input] $($($rest)*)?);
-    }};
-    // Some steps need the parser-owned diagnostics as well as the AST.
-    (@exec $steps:ident, $ctx:ident, $output:ident, [$($acc:ident)*] parsed_ast $(, $($rest:tt)*)?) => {{
-        let parsed_ast = $steps
-            .ast
-            .clone_arc()
-            .expect("parsed module must exist after the AST step");
-        compute_step!(@exec $steps, $ctx, $output, [$($acc)* parsed_ast] $($($rest)*)?);
-    }};
-    // Required input (name): load and unwrap.
-    (@exec $steps:ident, $ctx:ident, $output:ident, [$($acc:ident)*] $input:ident $(, $($rest:tt)*)?) => {{
-        let $input = $steps.$input.clone_arc().unwrap();
-        compute_step!(@exec $steps, $ctx, $output, [$($acc)* $input] $($($rest)*)?);
-    }};
+/// Proof that the current epoch of the transaction that owns the modules read with this token is
+/// `now`, and stays `now` for `'a`. The epoch only advances through `&mut Transaction`, so a token
+/// that borrows the transaction cannot outlive its epoch.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReadToken<'a> {
+    now: Epoch,
+    _transaction: PhantomData<&'a ()>,
+}
+
+impl ReadToken<'_> {
+    /// # Safety
+    /// For the token's lifetime, `now` is the current epoch of the transaction that owns every
+    /// `StepsMut` read with the token, and it does not change.
+    pub(crate) unsafe fn new(now: Epoch) -> Self {
+        Self {
+            now,
+            _transaction: PhantomData,
+        }
+    }
+
+    pub(crate) fn now(self) -> Epoch {
+        self.now
+    }
 }
 
 /// Lock-free storage for step computation results.
 ///
-/// Each slot is an `ArcSwapOption`, allowing concurrent readers to atomically
-/// load `Arc` references while writers store new values. `current_step` is the
-/// synchronization point between writers and readers: a reader seeing
-/// `current_step >= X` is guaranteed that the data for step X has been stored.
-///
-/// Also usable standalone (outside `ModuleStateMut`) for isolated step
-/// computation, e.g. in `report_timings`.
+/// Each slot is an `ArcSwapOption`. Only the holder of the module's computing flag computes and
+/// cleans, through a [`StepsWriter`]: a step's slot is filled once, and `current_step` is
+/// release-stored after it, so a reader that sees `current_step >= X` sees the data of step X.
+/// Slots are emptied in two ways: a clean resets the module for rebuilding while it is not
+/// checked in the current epoch, and an eviction ([`StepsMut::evict_ast`],
+/// [`StepsMut::evict_answers`]) drops the Ast or the Answers once the module is checked and the
+/// steps that read them are computed. Reads and evictions take a [`ReadToken`] for the current
+/// epoch.
 ///
 /// The slots are private so every borrowed read goes through [`StepSlot::with`],
 /// which holds the debt-bearing ArcSwap guard only while its callback runs, so
@@ -357,17 +348,25 @@ impl StepsMut {
         )
     }
 
+    /// A writer for the module's steps.
+    ///
+    /// # Safety
+    /// The caller holds the module's computing flag for the writer's lifetime.
+    pub(crate) unsafe fn writer(&self) -> StepsWriter<'_> {
+        StepsWriter(self)
+    }
+
+    /// A writer for steps that no other thread can see.
+    pub(crate) fn writer_mut(&mut self) -> StepsWriter<'_> {
+        StepsWriter(self)
+    }
+
     pub(crate) fn is_checked(&self, now: Epoch) -> bool {
         self.checked.load() == now
     }
 
     pub(crate) fn checked(&self) -> Epoch {
         self.checked.load()
-    }
-
-    /// Release-store `checked`: a reader that acquire-loads `now` sees every write before this.
-    pub(crate) fn set_checked(&self, now: Epoch) {
-        self.checked.store(now);
     }
 
     /// The next step to compute, if any.
@@ -378,67 +377,77 @@ impl StepsMut {
         }
     }
 
-    pub(crate) fn line_count(&self) -> usize {
+    /// The last step that completed, if any.
+    pub(crate) fn last_step(&self) -> Option<Step> {
+        self.current_step.load()
+    }
+
+    pub(crate) fn line_count(&self, _token: ReadToken<'_>) -> usize {
         self.load
             .with(|load| load.map_or(0, |load| load.module_info.line_count()))
     }
 
-    /// Compute a step.
-    ///
-    /// This method:
-    /// 1. Reads inputs from slots (via ArcSwap)
-    /// 2. Calls the appropriate `Step::step_*` function
-    /// 3. Stores the result via ArcSwap
-    /// 4. Release-stores `current_step`
-    ///
-    /// Old data for diffing is stored in `old_*` fields by `reset_for_rebuild()`,
-    /// not captured here.
-    pub(crate) fn compute<Lookup: LookupExport + LookupAnswer>(
-        &self,
-        step: Step,
-        ctx: &Context<Lookup>,
-    ) {
-        match step {
-            Step::Load => compute_step!(self, ctx, load =),
-            Step::Ast => compute_step!(self, ctx, ast = load),
-            Step::Exports => compute_step!(self, ctx, exports = load, ast),
-            Step::Answers => compute_step!(self, ctx, answers = load, parsed_ast, exports),
-            Step::Solutions => compute_step!(self, ctx, solutions = load, ast?, answers),
-        }
-        // Release-store current_step: readers seeing this value are guaranteed
-        // to see the step data stored above.
-        self.current_step.store_completed(step);
+    pub(crate) fn get_load(&self, _token: ReadToken<'_>) -> Option<Arc<Load>> {
+        self.load.clone_arc()
     }
 
-    /// Reset steps for recomputation. Optionally clears AST, always clears
-    /// exports/answers/solutions (returning them as `OldData` for later diffing).
-    /// Uses relaxed ordering — caller is responsible for a subsequent release-store
-    /// on another variable (e.g. `checked` epoch) to make these writes visible.
-    pub(crate) fn reset_for_rebuild(&self, clear_ast: bool, old: &mut OldData) {
-        if clear_ast {
-            self.ast.store(None);
-        }
+    pub(crate) fn get_ast(&self, _token: ReadToken<'_>) -> Option<Arc<ParsedModule>> {
+        self.ast.clone_arc()
+    }
 
-        // Determine the new last_step value based on what data remains.
-        // This must be computed AFTER clearing/storing data above.
-        let new_last_step = if clear_ast || self.ast.is_none() {
-            if self.load.is_some() {
-                Some(Step::Load)
-            } else {
-                None
-            }
-        } else {
-            Some(Step::Ast)
-        };
+    pub(crate) fn get_exports(&self, _token: ReadToken<'_>) -> Option<Arc<Exports>> {
+        self.exports.clone_arc()
+    }
 
-        // Take and clear exports/answers/solutions, saving for diffing at Solutions step.
-        old.exports = self.exports.swap(None);
-        old.answers = self.answers.swap(None);
-        old.solutions = self.solutions.swap(None);
+    pub(crate) fn get_answers(&self, _token: ReadToken<'_>) -> Option<Arc<Answers>> {
+        self.answers.clone_arc()
+    }
 
-        // Relaxed is fine here because the caller will release-store on `checked`,
-        // which synchronizes all these writes with readers.
-        self.current_step.store(new_last_step, Ordering::Relaxed);
+    pub(crate) fn get_solutions(&self, _token: ReadToken<'_>) -> Option<Arc<Solutions>> {
+        self.solutions.clone_arc()
+    }
+
+    pub(crate) fn with_answers<R>(
+        &self,
+        _token: ReadToken<'_>,
+        f: impl for<'a> FnOnce(Option<&'a Answers>) -> R,
+    ) -> R {
+        self.answers.with(f)
+    }
+
+    pub(crate) fn with_solutions<R>(
+        &self,
+        _token: ReadToken<'_>,
+        f: impl for<'a> FnOnce(Option<&'a Solutions>) -> R,
+    ) -> R {
+        self.solutions.with(f)
+    }
+
+    /// Check that the module is checked in `token`'s epoch and has completed `step`, the last
+    /// step that reads the data being evicted. Both stay true while the token lives: a clean runs
+    /// only before the module is checked in the epoch, and steps only advance. So an eviction
+    /// needs no exclusion: no clean resets the slot meanwhile, and no step that reads it runs.
+    fn assert_evictable(&self, token: ReadToken<'_>, step: Step) {
+        assert!(
+            self.is_checked(token.now),
+            "step data is evicted only once the module is checked in the current epoch"
+        );
+        assert!(
+            self.last_step() >= Some(step),
+            "step data is evicted only once the steps that read it are computed"
+        );
+    }
+
+    /// Evict the Ast, once the Answers are computed. Any thread with a token may evict.
+    pub(crate) fn evict_ast(&self, token: ReadToken<'_>) {
+        self.assert_evictable(token, Step::Answers);
+        self.ast.store(None);
+    }
+
+    /// Evict the Answers, once the Solutions are computed. Any thread with a token may evict.
+    pub(crate) fn evict_answers(&self, token: ReadToken<'_>) {
+        self.assert_evictable(token, Step::Solutions);
+        self.answers.store(None);
     }
 
     /// Consume and produce frozen `Steps` without ArcSwap's debt handoff.
@@ -455,53 +464,122 @@ impl StepsMut {
             solutions: self.solutions.into_inner(),
         }
     }
+}
 
-    /// The last step that completed, if any.
-    pub(crate) fn last_step(&self) -> Option<Step> {
-        self.current_step.load()
-    }
+/// The right to compute and clean a module's steps: held by the holder of its computing flag, or by the owner
+/// of steps that no other thread can see.
+pub(crate) struct StepsWriter<'a>(&'a StepsMut);
 
+impl StepsWriter<'_> {
     pub(crate) fn get_load(&self) -> Option<Arc<Load>> {
-        self.load.clone_arc()
-    }
-
-    pub(crate) fn get_ast(&self) -> Option<Arc<ParsedModule>> {
-        self.ast.clone_arc()
+        self.0.load.clone_arc()
     }
 
     pub(crate) fn get_exports(&self) -> Option<Arc<Exports>> {
-        self.exports.clone_arc()
+        self.0.exports.clone_arc()
     }
 
-    pub(crate) fn get_answers(&self) -> Option<Arc<Answers>> {
-        self.answers.clone_arc()
+    /// Fill the empty `slot`.
+    fn publish<T>(slot: &StepSlot<T>, value: Arc<T>) {
+        assert!(slot.is_none(), "a step slot is filled only when empty");
+        slot.store(Some(value));
     }
 
-    pub(crate) fn get_solutions(&self) -> Option<Arc<Solutions>> {
-        self.solutions.clone_arc()
-    }
-
-    pub(crate) fn store_load(&self, load: Option<Arc<Load>>) {
-        self.load.store(load);
-    }
-
-    pub(crate) fn clear_ast(&self) {
-        self.ast.store(None);
-    }
-
-    pub(crate) fn clear_answers(&self) {
-        self.answers.store(None);
-    }
-
-    pub(crate) fn with_answers<R>(&self, f: impl for<'a> FnOnce(Option<&'a Answers>) -> R) -> R {
-        self.answers.with(f)
-    }
-
-    pub(crate) fn with_solutions<R>(
+    /// Compute a step and publish it.
+    pub(crate) fn compute<Lookup: LookupExport + LookupAnswer>(
         &self,
-        f: impl for<'a> FnOnce(Option<&'a Solutions>) -> R,
-    ) -> R {
-        self.solutions.with(f)
+        step: Step,
+        ctx: &Context<Lookup>,
+    ) {
+        let steps = self.0;
+        let load = || {
+            steps
+                .load
+                .clone_arc()
+                .expect("load must exist after the Load step")
+        };
+        let ast = || {
+            steps
+                .ast
+                .clone_arc()
+                .expect("parsed module must exist after the AST step")
+        };
+        match step {
+            Step::Load => Self::publish(&steps.load, Step::step_load(ctx)),
+            Step::Ast => Self::publish(&steps.ast, Step::step_ast(ctx, load())),
+            Step::Exports => Self::publish(&steps.exports, Step::step_exports(ctx, load(), ast())),
+            Step::Answers => {
+                let exports = steps
+                    .exports
+                    .clone_arc()
+                    .expect("exports must exist after the Exports step");
+                Self::publish(
+                    &steps.answers,
+                    Step::step_answers(ctx, load(), ast(), exports),
+                )
+            }
+            Step::Solutions => {
+                let answers = steps
+                    .answers
+                    .clone_arc()
+                    .expect("answers must exist after the Answers step");
+                Self::publish(
+                    &steps.solutions,
+                    Step::step_solutions(ctx, load(), steps.ast.clone_arc(), answers),
+                )
+            }
+        }
+        // Release-store current_step: readers seeing this value are guaranteed
+        // to see the step data published above.
+        steps.current_step.store_completed(step);
+    }
+
+    /// The module is cleaned for `token`'s epoch. Release-stores `checked`, so a reader that
+    /// acquire-loads it sees every write before this.
+    pub(crate) fn set_checked(&self, token: ReadToken<'_>) {
+        self.0.checked.store(token.now);
+    }
+
+    /// Replace the load during a clean, before `reset_for_rebuild`.
+    pub(crate) fn store_load(&self, token: ReadToken<'_>, load: Option<Arc<Load>>) {
+        assert!(
+            !self.0.is_checked(token.now),
+            "a module is reset only before it is checked in the current epoch"
+        );
+        self.0.load.store(load);
+    }
+
+    /// Reset steps for recomputation. Optionally clears AST, always clears
+    /// exports/answers/solutions (returning them as `OldData` for later diffing).
+    /// Uses relaxed ordering — caller is responsible for a subsequent release-store
+    /// on `checked` to make these writes visible.
+    pub(crate) fn reset_for_rebuild(
+        &self,
+        token: ReadToken<'_>,
+        clear_ast: bool,
+        old: &mut OldData,
+    ) {
+        let steps = self.0;
+        assert!(
+            !steps.is_checked(token.now),
+            "a module is reset only before it is checked in the current epoch"
+        );
+        if clear_ast {
+            steps.ast.store(None);
+        }
+        old.exports = steps.exports.swap(None);
+        old.answers = steps.answers.swap(None);
+        old.solutions = steps.solutions.swap(None);
+        let new_last_step = if steps.ast.is_some() {
+            Some(Step::Ast)
+        } else if steps.load.is_some() {
+            Some(Step::Load)
+        } else {
+            None
+        };
+        // Relaxed is fine here because the caller will release-store on `checked`,
+        // which synchronizes this write with readers.
+        steps.current_step.store(new_last_step, Ordering::Relaxed);
     }
 }
 

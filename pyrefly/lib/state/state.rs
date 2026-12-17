@@ -186,6 +186,7 @@ use crate::state::require::RequireLevels;
 use crate::state::steps::Context;
 use crate::state::steps::ParsedModule;
 use crate::state::steps::PysaContext;
+use crate::state::steps::ReadToken;
 use crate::state::steps::Step;
 use crate::state::steps::StepsMut;
 use crate::state::subscriber::Subscriber;
@@ -1234,6 +1235,15 @@ pub struct Transaction<'a> {
 }
 
 impl<'a> Transaction<'a> {
+    /// A token for reading the steps of this transaction's modules.
+    pub(crate) fn read_token(&self) -> ReadToken<'_> {
+        // SAFETY: `self.data.now` changes only through `&mut self` (in `run_step`), so it is the
+        // current epoch for as long as the token borrows `self`. The modules in
+        // `self.data.updated_modules`, the only `StepsMut` read with the token, belong to this
+        // transaction alone.
+        unsafe { ReadToken::new(self.data.now) }
+    }
+
     /// Drops the lock and retains just the underlying data.
     pub(crate) fn save(self, telemetry: &mut TelemetryEvent) -> TransactionData<'a> {
         let Transaction {
@@ -1409,11 +1419,11 @@ impl<'a> Transaction<'a> {
     }
 
     pub fn get_solutions(&self, handle: &Handle) -> Option<Arc<Solutions>> {
-        self.with_module_inner(handle, |x| x.get_solutions())
+        self.with_module_inner(handle, |x| x.get_solutions(self.read_token()))
     }
 
     pub(crate) fn get_answers(&self, handle: &Handle) -> Option<Arc<Answers>> {
-        self.with_module_inner(handle, |x| x.get_answers())
+        self.with_module_inner(handle, |x| x.get_answers(self.read_token()))
     }
 
     /// Look up the `BindingsMetadata` of a module.
@@ -1453,7 +1463,7 @@ impl<'a> Transaction<'a> {
     }
 
     pub(crate) fn get_ast(&self, handle: &Handle) -> Option<Arc<ruff_python_ast::ModModule>> {
-        self.with_module_inner(handle, |x| x.get_ast())
+        self.with_module_inner(handle, |x| x.get_ast(self.read_token()))
     }
 
     pub(crate) fn endpoint_module_cache(&self) -> &EndpointModuleCache {
@@ -1461,7 +1471,7 @@ impl<'a> Transaction<'a> {
     }
 
     pub(crate) fn get_parsed_module(&self, handle: &Handle) -> Option<Arc<ParsedModule>> {
-        self.with_module_inner(handle, |x| x.get_parsed_module())
+        self.with_module_inner(handle, |x| x.get_parsed_module(self.read_token()))
     }
 
     pub(crate) fn get_config(&self, handle: &Handle) -> Option<ArcId<ConfigFile>> {
@@ -1470,7 +1480,7 @@ impl<'a> Transaction<'a> {
     }
 
     pub(crate) fn get_load(&self, handle: &Handle) -> Option<Arc<Load>> {
-        self.with_module_inner(handle, |x| x.get_load())
+        self.with_module_inner(handle, |x| x.get_load(self.read_token()))
     }
 
     /// The load of `handle`, loading the module if this transaction has not. A module that this
@@ -1495,23 +1505,24 @@ impl<'a> Transaction<'a> {
         self.demand(module_data, Step::Load);
         module_data
             .state
-            .get_load()
+            .get_load(self.read_token())
             .expect("a module has a load once its load step is computed")
     }
 
     pub fn get_errors<'b>(&self, handles: impl IntoIterator<Item = &'b Handle>) -> Errors {
+        let token = self.read_token();
         Errors::new(
             handles
                 .into_iter()
                 .filter_map(|handle| {
                     self.with_module_config_inner(handle, |config, x| {
                         Some(LoadErrors {
-                            load: x.get_load()?,
-                            parse_errors: x.parse_errors(),
-                            binding_errors: x.binding_errors(),
-                            solve_errors: x.solve_errors(),
+                            load: x.get_load(token)?,
+                            parse_errors: x.parse_errors(token),
+                            binding_errors: x.binding_errors(token),
+                            solve_errors: x.solve_errors(token),
                             import_cycle_errors: self.data.import_cycles.errors(handle),
-                            module_ranges: x.module_ranges(),
+                            module_ranges: x.module_ranges(token),
                             config: config.dupe(),
                         })
                     })
@@ -1802,7 +1813,7 @@ impl<'a> Transaction<'a> {
             }
         } else {
             for (handle, module) in self.data.updated_modules.iter_unordered() {
-                let lines = module.state.line_count();
+                let lines = module.state.line_count(self.read_token());
                 if user_handles.contains(handle) {
                     user_lines += lines;
                 } else {
@@ -1934,7 +1945,7 @@ impl<'a> Transaction<'a> {
             let deps = mem::take(&mut *deps_lock);
             *module_data.django_model_modules.write() = None;
             *module_data.django_settings_module.write() = None;
-            guard.rebuild(clear_ast, self.data.now, &mut module_data.old.lock());
+            guard.rebuild(clear_ast, self.read_token(), &mut module_data.old.lock());
             for dep_handle in deps.keys() {
                 let mut rdeps = self.get_module(dep_handle).rdeps.lock();
                 let removed = Arc::make_mut(&mut rdeps).remove(&module_data.handle);
@@ -1949,7 +1960,7 @@ impl<'a> Transaction<'a> {
             // We have increased the `Require` level, so redo everything to make sure
             // we capture everything.
             // Could be optimized to do less work (e.g. if you had Retain::Error before don't need to reload)
-            guard.store_load(None);
+            guard.store_load(self.read_token(), None);
             rebuild(true);
             return;
         }
@@ -1984,12 +1995,15 @@ impl<'a> Transaction<'a> {
                 ) {
                     self.data.inputs_changed.store(true, Ordering::Relaxed);
                 }
-                guard.store_load(Some(Arc::new(Load::load_from_data(
-                    module_data.handle.key(),
-                    old_load.error_style,
-                    file_contents,
-                    self_error,
-                ))));
+                guard.store_load(
+                    self.read_token(),
+                    Some(Arc::new(Load::load_from_data(
+                        module_data.handle.key(),
+                        old_load.error_style,
+                        file_contents,
+                        self_error,
+                    ))),
+                );
                 rebuild(true);
                 return;
             }
@@ -1999,11 +2013,14 @@ impl<'a> Transaction<'a> {
         if dirty.deps()
             && let Some(old_load) = guard.get_load()
         {
-            guard.store_load(Some(Arc::new(Load {
-                load_errors: old_load.load_errors.dupe(),
-                error_style: old_load.error_style,
-                module_info: old_load.module_info.clone(),
-            })));
+            guard.store_load(
+                self.read_token(),
+                Some(Arc::new(Load {
+                    load_errors: old_load.load_errors.dupe(),
+                    error_style: old_load.error_style,
+                    module_info: old_load.module_info.clone(),
+                })),
+            );
             rebuild(false);
             return;
         }
@@ -2082,11 +2099,14 @@ impl<'a> Transaction<'a> {
             if is_dirty {
                 // Create new ErrorCollector to clear old errors from the previous config
                 if let Some(old_load) = guard.get_load() {
-                    guard.store_load(Some(Arc::new(Load {
-                        load_errors: old_load.load_errors.dupe(),
-                        error_style: old_load.error_style,
-                        module_info: old_load.module_info.clone(),
-                    })));
+                    guard.store_load(
+                        self.read_token(),
+                        Some(Arc::new(Load {
+                            load_errors: old_load.load_errors.dupe(),
+                            error_style: old_load.error_style,
+                            module_info: old_load.module_info.clone(),
+                        })),
+                    );
                 }
                 rebuild(false);
                 return;
@@ -2094,7 +2114,7 @@ impl<'a> Transaction<'a> {
         }
 
         // The module was not dirty.
-        guard.finish_clean(self.data.now);
+        guard.finish_clean(self.read_token());
     }
 
     /// Try to mark a module as dirty due to dependency changes.
@@ -2269,7 +2289,7 @@ impl<'a> Transaction<'a> {
                 if let Some(old_exp) = old_exports {
                     let new_exports = module_data
                         .state
-                        .get_exports()
+                        .get_exports(self.read_token())
                         .expect("exports must exist after computing Solutions");
                     old_exp.changed_exports(&new_exports, ctx.lookup, &mut changed);
                 }
@@ -2277,7 +2297,7 @@ impl<'a> Transaction<'a> {
                 // Solutions diffing: compare old vs new solutions.
                 let new_solutions = module_data
                     .state
-                    .get_solutions()
+                    .get_solutions(self.read_token())
                     .expect("solutions must exist after computing Solutions");
                 // Class rows: the fields each class declares and its definition facts, which other
                 // modules read from the row rather than through an exported key. Without old
@@ -2319,7 +2339,7 @@ impl<'a> Transaction<'a> {
                 if !require.keep_ast() && !reporter_reads_ast {
                     // We have captured the Ast, and must have already built Exports (we do it serially),
                     // so won't need the Ast again.
-                    post.evict_ast();
+                    post.evict_ast(self.read_token());
                 }
             } else if todo == Step::Solutions {
                 if let Some(cinderx_reporter) = self.data.cinderx_reporter.as_ref() {
@@ -2331,16 +2351,16 @@ impl<'a> Transaction<'a> {
                     pysa_reporter.report_module(&module_data.handle, self);
                 }
                 if !require.keep_ast() && reporter_reads_ast {
-                    post.evict_ast();
+                    post.evict_ast(self.read_token());
                 }
                 if let Some(hook) = &self.data.solutions_hook {
                     hook(&module_data.handle, self);
                 }
                 if !require.keep_answers() || self.data.evict_answers_after_scip_hook {
                     // From now on we can use the solutions directly, so evict the answers.
-                    post.evict_answers();
+                    post.evict_answers(self.read_token());
                 }
-                load_result = module_data.state.get_load();
+                load_result = module_data.state.get_load(self.read_token());
             }
             if !changed.is_empty() {
                 assert!(
@@ -2550,7 +2570,7 @@ impl<'a> Transaction<'a> {
 
     fn lookup_export(&self, module_data: &ArcId<ModuleDataMut>) -> Arc<Exports> {
         self.demand(module_data, Step::Exports);
-        module_data.state.get_exports().unwrap()
+        module_data.state.get_exports(self.read_token()).unwrap()
     }
 
     /// Look up the location of an exported name in a module.
@@ -2567,7 +2587,7 @@ impl<'a> Transaction<'a> {
 
         match export_map.get(name)? {
             ExportLocation::ThisModule(export) => {
-                let load = module_data.state.get_load()?;
+                let load = module_data.state.get_load(self.read_token())?;
                 Some((load.module_info.dupe(), export.location))
             }
             ExportLocation::OtherModule(other_module, alias) => {
@@ -2588,14 +2608,16 @@ impl<'a> Transaction<'a> {
     ) -> &'answer AnswerProvider {
         // Cheap if already done.
         self.demand(module_data, Step::Answers);
-        answer_scope.retain_module(module_data, || match module_data.state.get_answers() {
-            Some(answers) => AnswerProvider::Answers(answers),
-            None => AnswerProvider::Solutions(
-                module_data
-                    .state
-                    .get_solutions()
-                    .expect("answers evicted implies solutions exist"),
-            ),
+        answer_scope.retain_module(module_data, || {
+            match module_data.state.get_answers(self.read_token()) {
+                Some(answers) => AnswerProvider::Answers(answers),
+                None => AnswerProvider::Solutions(
+                    module_data
+                        .state
+                        .get_solutions(self.read_token())
+                        .expect("answers evicted implies solutions exist"),
+                ),
+            }
         })
     }
 
@@ -3058,8 +3080,8 @@ impl<'a> Transaction<'a> {
     ) -> Option<R> {
         let module_data = self.get_module(handle);
         let lookup = self.lookup(module_data);
-        let load = module_data.state.get_load()?;
-        let answers = module_data.state.get_answers()?;
+        let load = module_data.state.get_load(self.read_token())?;
+        let answers = module_data.state.get_answers(self.read_token())?;
         let errors = ErrorCollector::new(load.module_info.dupe(), ErrorStyle::Delayed);
         let stdlib = self.get_stdlib(handle);
         let recurser = VarRecurser::new();
@@ -3431,7 +3453,7 @@ impl<'a> Transaction<'a> {
             };
 
             let m = self.get_module(&m.handle);
-            let alt = StepsMut::new_loaded(m.state.get_load().unwrap());
+            let mut alt = StepsMut::new_loaded(m.state.get_load(self.read_token()).unwrap());
             let require = m.state.require();
             let stdlib = self.get_stdlib(&m.handle);
             let config = m.config.read();
@@ -3466,18 +3488,23 @@ impl<'a> Transaction<'a> {
             };
             while let Some(step) = alt.next_step() {
                 let start = Instant::now();
-                alt.compute(step, &ctx);
+                alt.writer_mut().compute(step, &ctx);
                 write(&step, start)?;
                 if step == Step::Exports {
                     let start = Instant::now();
-                    let exports = alt.get_exports().unwrap();
+                    let exports = alt.writer_mut().get_exports().unwrap();
                     exports.wildcard(ctx.lookup);
                     exports.exports(ctx.lookup);
                     write(&"Exports-force", start)?;
                 }
             }
             if let Some(subscriber) = &self.data.subscriber {
-                subscriber.finish_work(self, &m.handle, &alt.get_load().unwrap(), false);
+                subscriber.finish_work(
+                    self,
+                    &m.handle,
+                    &alt.writer_mut().get_load().unwrap(),
+                    false,
+                );
             }
         }
         self.data.subscriber = None; // Finalize the progress bar before printing to stderr
@@ -3576,7 +3603,7 @@ impl<'a> Transaction<'a> {
         self.demand(module_data, Step::last());
         module_data
             .state
-            .get_solutions()
+            .get_solutions(self.read_token())
             .expect("solutions must exist after demand")
             .pysa_solutions()
             .expect("pysa_solutions must exist when pysa reporting is enabled")
@@ -3592,7 +3619,7 @@ impl<'a> Transaction<'a> {
         self.demand(module_data, Step::last());
         let solutions = module_data
             .state
-            .get_solutions()
+            .get_solutions(self.read_token())
             .expect("solutions must exist after demand");
         if let Some(cinderx_solutions) = solutions.cinderx_solutions() {
             return cinderx_solutions.clone();
@@ -3893,14 +3920,18 @@ impl<'a> TransactionHandle<'a> {
             self.transaction.demand(module_data, Step::Answers);
             let metadata = module_data
                 .state
-                .with_answers(|answers| answers.map(|answers| answers.bindings().metadata().dupe()))
+                .with_answers(self.transaction.read_token(), |answers| {
+                    answers.map(|answers| answers.bindings().metadata().dupe())
+                })
                 .unwrap_or_else(|| {
-                    module_data.state.with_solutions(|solutions| {
-                        solutions
-                            .expect("answers evicted implies solutions exist")
-                            .metadata()
-                            .dupe()
-                    })
+                    module_data
+                        .state
+                        .with_solutions(self.transaction.read_token(), |solutions| {
+                            solutions
+                                .expect("answers evicted implies solutions exist")
+                                .metadata()
+                                .dupe()
+                        })
                 });
             ModuleRows {
                 metadata,
@@ -4071,12 +4102,15 @@ impl<'a> TransactionHandle<'a> {
         // They do not establish new dependencies.
         let module_data = self.transaction.get_imported_module(&calc_id.0);
 
-        if let Some(answers) = module_data.state.get_answers() {
+        if let Some(answers) = module_data.state.get_answers(self.transaction.read_token()) {
             TargetAnswers::Available {
                 answers,
                 module_data,
             }
-        } else if module_data.state.get_solutions().is_some()
+        } else if module_data
+            .state
+            .get_solutions(self.transaction.read_token())
+            .is_some()
             && module_data.state.last_step() == Some(Step::Solutions)
         {
             // The target module's Answers have been evicted, but Solutions
