@@ -625,4 +625,34 @@ django_settings_module = "myproject.settings"
         );
         Ok(())
     }
+
+    #[test]
+    fn test_migrate_non_string_django_settings_module() {
+        let src = r#"[tool.mypy]
+files = ["src"]
+plugins = ["mypy_django_plugin.main"]
+
+[tool.django-stubs]
+django_settings_module = false
+"#;
+        // The plugin option should not prevent migration of `files`.
+        assert!(parse_pyproject_config(src).is_err());
+    }
+
+    #[test]
+    fn test_migrate_django_settings_module_with_literal_quotes() -> anyhow::Result<()> {
+        let src = r#"[tool.mypy]
+plugins = ["mypy_django_plugin.main"]
+
+[tool.django-stubs]
+django_settings_module = '"myproject.settings"'
+"#;
+        let cfg = parse_pyproject_config(src)?;
+        // The inner quotes are part of the TOML value, not INI quoting.
+        assert_eq!(
+            cfg.django_settings_module,
+            Some(ModuleName::from_str("myproject.settings"))
+        );
+        Ok(())
+    }
 }
