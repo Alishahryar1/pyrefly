@@ -616,12 +616,10 @@ impl CalcStack {
             .and_modify(|positions| positions.push(position))
             .or_insert_with(|| Vec1::new(position));
 
-        // Membership back-edge detection: check if the target is a member of
-        // a *non-top* SCC. If so, this is a cross-SCC back-edge that must merge
-        // all SCCs from that index to the top and demote (restart at iteration 1).
-        //
-        // This check runs BEFORE the top-SCC membership check because cross-SCC
-        // back-edges must be caught first.
+        // Membership check: if the target is a member of any SCC, its node
+        // state in the top SCC determines the action. A member of a *non-top*
+        // SCC is a cross-SCC back-edge that must first merge all SCCs from that
+        // index to the top and demote (restart at iteration 1).
         //
         // Borrow safety: `find_scc_containing` returns an owned
         // `Option<usize>`, so the shared borrow on `scc_stack` is released
@@ -670,20 +668,6 @@ impl CalcStack {
             return guard;
         }
 
-        // Top-SCC membership check: if the target is already a member of the
-        // top SCC's iteration state, determine the action from its node state.
-        // This catches back-edges within the top SCC and any member that is
-        // already tracked in the top SCC's iteration state.
-        //
-        // Borrow safety: `get_iteration_node_state` returns an owned
-        // `SccNodeStateKind`, so the shared borrow on `scc_stack` is
-        // released before any exclusive borrow for mutation.
-        if self.get_iteration_node_state(current).is_some() {
-            // Top-SCC member handling is shared across all re-entry paths.
-            guard.action = self.binding_action_for_top_scc_member(answer_scope, current);
-            return guard;
-        }
-
         // At this point, the node is not a known member of any SCC. But it
         // may still *become* one. If this push itself closes a cycle,
         // `current_cycle` below triggers immediate SCC creation. Otherwise,
@@ -725,11 +709,11 @@ impl CalcStack {
     ///
     /// This is used in `calculate_and_record_answer` to detect nodes that
     /// became SCC members *during* computation. At push time, a node may not
-    /// be in any SCC yet (so `get_iteration_node_state` returns `None` and
-    /// `push` returns `Calculate`). But during `K::solve`, a dependency chain
-    /// can cycle back to this node, creating an SCC that includes it. After
-    /// `K::solve` returns, this check catches that case so the answer is
-    /// stored in SCC-local state rather than published directly.
+    /// be in any SCC yet (so `push` returns `Calculate`). But during
+    /// `K::solve`, a dependency chain can cycle back to this node, creating an
+    /// SCC that includes it. After `K::solve` returns, this check catches that
+    /// case so the answer is stored in SCC-local state rather than published
+    /// directly.
     fn is_scc_participant(&self, current: &CalcId) -> bool {
         let scc_stack = self.scc_stack.borrow();
         scc_stack
@@ -1073,7 +1057,7 @@ impl CalcStack {
     /// This is the shared logic for all paths in `push` that find a node in
     /// an SCC's iteration state: cross-SCC merge, same-top-SCC membership,
     /// and the iterative bypass. The mapping is:
-    /// - Fresh → mark InProgress, Calculate
+    /// - Fresh → mark InProgress, CalculateIterative
     /// - InProgressWithPreviousAnswer → mark recursion break, return previous answer
     /// - InProgressWithPlaceholder → return the SCC-local placeholder answer
     /// - InProgressCold → NeedsColdPlaceholder (caller allocates)
@@ -1087,7 +1071,7 @@ impl CalcStack {
         match kind {
             SccNodeStateKind::Fresh => {
                 self.set_iteration_node_in_progress(current);
-                BindingAction::Calculate
+                BindingAction::CalculateIterative
             }
             SccNodeStateKind::InProgressWithPreviousAnswer => {
                 self.mark_recursion_break(current);
@@ -1482,9 +1466,14 @@ impl SccNodeState {
 /// returning the action that `get_idx` should take. This is purely thread-local
 /// and never touches shared result slots.
 enum BindingAction<'answer> {
-    /// Calculate the binding and record the answer.
+    /// Calculate a binding that is not a known member of an SCC, and record
+    /// the answer.
     /// Action: call `calculate_and_record_answer`
     Calculate,
+    /// Calculate a member of the top SCC, which `push` has marked in progress,
+    /// and record the answer in SCC-local state.
+    /// Action: call `calculate_and_record_answer_iterative`
+    CalculateIterative,
     /// An answer is available in the top SCC.
     /// Borrowed and type-erased; will be downcast to `K::Answer` in `get_idx`.
     /// Action: downcast and return.
@@ -3030,6 +3019,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let frame = self.stack().push(self.answer_scope, &current);
             let borrowed = match frame.action() {
                 BindingAction::Calculate => self.calculate_and_record_answer(&current, idx),
+                BindingAction::CalculateIterative => {
+                    self.calculate_and_record_answer_iterative(&current, idx)
+                }
                 BindingAction::SccLocalAnswer(type_erased) => {
                     self.stack().record_scc_local_read();
                     type_erased
@@ -3067,15 +3059,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Calculate the answer for a binding using `K::solve` and record it.
     ///
     /// This is called when the `push` method determines we need to actually
-    /// compute the value (i.e., `push` returned `BindingAction::Calculate`).
+    /// compute the value of a node that is not a known member of an SCC (i.e.,
+    /// `push` returned `BindingAction::Calculate`). A node whose SCC membership
+    /// is known before computation begins is a member of the top SCC, and
+    /// `push` returns `BindingAction::CalculateIterative` for it instead, which
+    /// `calculate_and_record_answer_iterative` handles.
     ///
-    /// There are three recording paths, reflecting the fact that SCC membership
-    /// can be discovered at two different times:
-    ///
-    /// - **Already-known SCC member** (iterative path): If the node is already
-    ///   in the top SCC's iteration state at the start of this function, we
-    ///   delegate to `calculate_and_record_answer_iterative`. This applies
-    ///   whenever SCC membership is known before computation begins.
+    /// There are two recording paths, because a node can still become an SCC
+    /// member during its own computation:
     ///
     /// - **Became an SCC member during computation** (SCC discovery path): A
     ///   node may not be in any SCC when `push` returns `Calculate`, but a
@@ -3102,14 +3093,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
         SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
     {
-        // Already-known SCC member: the node was in the top SCC's
-        // iteration state when `push` was called.
-        // Delegate to the iterative path, which handles error suppression,
-        // convergence comparison, and SCC-local storage.
-        if self.stack().get_iteration_node_state(current).is_some() {
-            return self.calculate_and_record_answer_iterative(current, idx);
-        }
-
         // Skip trace sink setup during cold-start iterations: their answers and
         // diagnostics are intentionally discarded, so collecting trace side
         // effects would only add avoidable allocation churn.
@@ -3246,10 +3229,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Iterative path for `calculate_and_record_answer`.
+    /// Iterative counterpart of `calculate_and_record_answer`.
     ///
-    /// Called when the current CalcId is a member of the top SCC's iteration
-    /// state. Unlike the legacy path, this:
+    /// Called when `push` returns `BindingAction::CalculateIterative`, i.e. the
+    /// current CalcId is a member of the top SCC's iteration state. Unlike the
+    /// legacy path, this:
     /// - During cold-start iteration 1, bypasses `LoopPhi` bindings by
     ///   resolving only the value entering the loop. This prevents LoopPhi from
     ///   creating its own recursive placeholder, which would conflict with
@@ -4957,7 +4941,10 @@ mod scc_tests {
 
         let answer_scope = AnswerScope::new();
         let member_frame = calc_stack.push(&answer_scope, &member);
-        assert!(matches!(member_frame.action(), BindingAction::Calculate));
+        assert!(matches!(
+            member_frame.action(),
+            BindingAction::CalculateIterative
+        ));
 
         let recursive_frame = calc_stack.push(&answer_scope, &caller);
         assert!(matches!(
@@ -5560,9 +5547,10 @@ mod scc_tests {
         let answer_scope = AnswerScope::new();
         let frame = calc_stack.push(&answer_scope, &a);
         assert!(
-            matches!(frame.action(), BindingAction::Calculate),
-            "push should return Calculate for a Fresh member after merge"
+            matches!(frame.action(), BindingAction::CalculateIterative),
+            "push should return CalculateIterative for a Fresh member after merge"
         );
+        assert!(calc_stack.get_iteration_node_state(&a).is_some());
         frame.finish();
 
         // After merge, there should be exactly one SCC.
@@ -5621,7 +5609,7 @@ mod scc_tests {
         let answer_scope = AnswerScope::new();
         let frame = calc_stack.push(&answer_scope, &member);
         assert!(
-            matches!(frame.action(), BindingAction::Calculate),
+            matches!(frame.action(), BindingAction::CalculateIterative),
             "the absorbed caller should leave the requested member Fresh"
         );
         frame.finish();
