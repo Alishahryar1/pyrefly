@@ -6,6 +6,8 @@
  */
 
 use std::cmp::Ordering;
+use std::fmt;
+use std::fmt::Debug;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::path::PathBuf;
@@ -17,6 +19,7 @@ use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_name::ModuleNameWithKind;
 use pyrefly_python::module_path::ModulePath;
 use pyrefly_python::sys_info::SysInfo;
+use starlark_map::StarlarkHasher;
 use static_interner::Intern;
 use static_interner::Interner;
 
@@ -38,16 +41,16 @@ impl SitePackagePath {
     }
 }
 
-/// A handle to a Python module, containing its key, system information and the Python environment
-/// it is checked in.
-#[derive(Debug, Clone, Dupe)]
-pub struct Handle {
+/// The identity's fields are already interned and carry good hashes, so a fast hasher suffices.
+static HANDLE_IDENTITY_INTERNER: Interner<HandleIdentity, StarlarkHasher> = Interner::new();
+
+/// The fields of a handle that equality, hashing and ordering compare. There is one entry per
+/// module and Python environment that a handle was created for, and entries are never freed.
+#[derive(Debug)]
+struct HandleIdentity {
     /// The module's name and the path it was loaded from. A handle identifies its module by the
     /// exact key, so the in-memory and on-disk versions of a file have different handles.
     key: ModuleKey,
-    /// Whether the module name was inferred by fallback search path heuristics. This is not part of
-    /// the handle's identity: equality, hashing and ordering ignore it.
-    is_fallback: bool,
     sys_info: SysInfo,
     /// The site-package path of the Python environment this module is checked in, when that is an
     /// importer's environment rather than its own config's. One file can therefore have several
@@ -59,17 +62,58 @@ pub struct Handle {
     ignore_import_replacements: bool,
 }
 
+impl HandleIdentity {
+    fn fields(&self) -> (ExactModuleKey, SysInfo, Option<SitePackagePath>, bool) {
+        (
+            self.key.exact(),
+            self.sys_info,
+            self.importer_site_package_path,
+            self.ignore_import_replacements,
+        )
+    }
+
+    fn intern(self) -> Intern<Self> {
+        HANDLE_IDENTITY_INTERNER.intern(self)
+    }
+}
+
+impl PartialEq for HandleIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.fields() == other.fields()
+    }
+}
+
+impl Eq for HandleIdentity {}
+
+impl Hash for HandleIdentity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.fields().hash(state);
+    }
+}
+
+/// A handle to a Python module, containing its key, system information and the Python environment
+/// it is checked in. The fields that identify it are interned, so a handle is two words, and
+/// comparing and hashing it costs about as much as for a pointer.
+#[derive(Clone, Dupe)]
+pub struct Handle {
+    identity: Intern<HandleIdentity>,
+    /// Whether the module name was inferred by fallback search path heuristics. This is not part of
+    /// the handle's identity: equality, hashing and ordering ignore it.
+    is_fallback: bool,
+}
+
 impl PartialEq for Handle {
     fn eq(&self, other: &Self) -> bool {
-        self.identity() == other.identity()
+        self.identity == other.identity
     }
 }
 
 impl Eq for Handle {}
 
+/// The hash stored with the interned identity.
 impl Hash for Handle {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.identity().hash(state);
+        self.identity.hash(state);
     }
 }
 
@@ -79,9 +123,23 @@ impl PartialOrd for Handle {
     }
 }
 
+/// Orders by exact module key, `SysInfo`, importer site-package path and import-replacement
+/// bypassing, which is the same in every run.
 impl Ord for Handle {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.identity().cmp(&other.identity())
+        if self.identity == other.identity {
+            return Ordering::Equal;
+        }
+        self.identity.fields().cmp(&other.identity.fields())
+    }
+}
+
+impl Debug for Handle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Handle")
+            .field("identity", &*self.identity)
+            .field("is_fallback", &self.is_fallback)
+            .finish()
     }
 }
 
@@ -94,18 +152,21 @@ impl Handle {
     /// Create a new handle with a guaranteed module name for the module with `key`.
     pub fn from_key(key: ModuleKey, sys_info: SysInfo) -> Self {
         Self {
-            key,
+            identity: HandleIdentity {
+                key,
+                sys_info,
+                importer_site_package_path: None,
+                ignore_import_replacements: false,
+            }
+            .intern(),
             is_fallback: false,
-            sys_info,
-            importer_site_package_path: None,
-            ignore_import_replacements: false,
         }
     }
 
     /// A handle for another module with the same `SysInfo`, checked in the Python environment of
     /// its own config.
     pub fn for_module(&self, module: ModuleName, path: ModulePath) -> Self {
-        Self::new(module, path, self.sys_info.dupe())
+        Self::new(module, path, self.sys_info().dupe())
     }
 
     /// Create a new handle from a ModuleNameWithKind.
@@ -120,21 +181,15 @@ impl Handle {
         }
     }
 
-    /// The fields that equality, hashing and ordering compare.
-    fn identity(&self) -> (ExactModuleKey, SysInfo, Option<SitePackagePath>, bool) {
-        (
-            self.key.exact(),
-            self.sys_info,
-            self.importer_site_package_path,
-            self.ignore_import_replacements,
-        )
-    }
-
     /// This module, checked in the Python environment with site-package path `path`, or in the
     /// Python environment of its own config if `path` is `None`.
     pub fn with_importer_site_package_path(self, path: Option<SitePackagePath>) -> Self {
         Self {
-            importer_site_package_path: path,
+            identity: HandleIdentity {
+                importer_site_package_path: path,
+                ..*self.identity
+            }
+            .intern(),
             ..self
         }
     }
@@ -143,14 +198,18 @@ impl Handle {
     #[expect(dead_code, reason = "preparatory plumbing for an upcoming commit")]
     pub(crate) fn with_ignore_import_replacements(self, ignore: bool) -> Self {
         Self {
-            ignore_import_replacements: ignore,
+            identity: HandleIdentity {
+                ignore_import_replacements: ignore,
+                ..*self.identity
+            }
+            .intern(),
             ..self
         }
     }
 
     /// Get the underlying module name.
     pub fn module(&self) -> ModuleName {
-        self.key.name()
+        self.key().name()
     }
 
     /// Get the module name kind (guaranteed or fallback).
@@ -163,25 +222,25 @@ impl Handle {
     }
 
     pub fn path(&self) -> &ModulePath {
-        self.key.path()
+        self.key().path()
     }
 
     /// The module's name and the path it was loaded from.
     pub fn key(&self) -> ModuleKey {
-        self.key
+        self.identity.key
     }
 
     pub fn sys_info(&self) -> &SysInfo {
-        &self.sys_info
+        &self.identity.deref_static().sys_info
     }
 
     pub fn importer_site_package_path(&self) -> Option<SitePackagePath> {
-        self.importer_site_package_path
+        self.identity.importer_site_package_path
     }
 
     #[expect(dead_code, reason = "preparatory plumbing for an upcoming commit")]
     pub(crate) fn ignore_import_replacements(&self) -> bool {
-        self.ignore_import_replacements
+        self.identity.ignore_import_replacements
     }
 
     /// Returns true if this handle's module name was created using fallback heuristics.
