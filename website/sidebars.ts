@@ -79,6 +79,7 @@ let docsSidebar = [
                     'migrate/pyright/diagnostics-reference',
                 ],
             },
+            'migrate/basedpyright',
             'migrate/pylint',
         ],
     },

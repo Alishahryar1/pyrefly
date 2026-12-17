@@ -32,8 +32,12 @@ comparison.
   `mypy.ini`, `setup.cfg`, or `[tool.mypy]`.
 - **[Migrate from Pyright](pyright/index.mdx)** for a project configured with
   `pyrightconfig.json` or `[tool.pyright]`, including Pylance users.
+- <Since version="1.4.0">**[Migrate from BasedPyright](basedpyright.mdx)** for
+  a project configured with `[tool.basedpyright]`.</Since>
+  <Since version="1.6.0">The guide also covers migration from a BasedPyright
+  `pyrightconfig.json`.</Since>
 
-Both guides follow the same shape: install Pyrefly and convert the config, check
+Each guide follows the same shape: install Pyrefly and convert the config, check
 the mapping is faithful, then handle the remaining errors and drop your old
 checker.
 
@@ -49,7 +53,7 @@ checker.
     python -m pip install pyrefly
     ```
 
-2. Convert your existing mypy or Pyright config into a native Pyrefly one:
+2. Convert your existing type checker configuration to Pyrefly's format:
 
     ```sh
     pyrefly init
