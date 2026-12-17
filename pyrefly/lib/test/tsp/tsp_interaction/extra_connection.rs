@@ -127,3 +127,29 @@ fn test_semantic_tokens_on_extra_connection() {
 
     tsp.shutdown();
 }
+
+/// Shutting down closes the extra connections, which hold the server, so the main
+/// connection closes even while an extra client stays connected.
+#[test]
+fn test_shutdown_closes_extra_connections() {
+    let temp_dir = TempDir::new().unwrap();
+    write_pyproject(temp_dir.path());
+    let socket = temp_dir.path().join("extra.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    let mut tsp = TspInteraction::new();
+    tsp.set_root(temp_dir.path().to_path_buf());
+    tsp.initialize(Default::default());
+    tsp.server.send_message(Message::Request(Request {
+        id: RequestId::from(2),
+        method: "typeServer/connection".to_owned(),
+        params: json!({ "kind": "ipc", "type": "open", "args": [socket.to_str().unwrap()] }),
+        activity_key: None,
+    }));
+    let (_stream, _) = listener.accept().unwrap();
+    let response = tsp.client.receive_response_skip_notifications();
+    assert_eq!(response.result.unwrap()["success"], true);
+
+    tsp.shutdown();
+    tsp.client.expect_disconnect();
+}

@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::mem;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -589,10 +590,15 @@ impl<T: TspInterface> TspServer<T> {
         let extra_conn = TspExtraConnection::new(self.clone(), extra_sender.clone());
         let (close_tx, close_rx) = crossbeam_channel::bounded::<()>(1);
 
-        extra_connections.insert(transport.clone(), ExtraConnectionHandle { close_tx });
+        extra_connections.insert(
+            transport.clone(),
+            ExtraConnectionHandle {
+                close_tx: close_tx.clone(),
+            },
+        );
         drop(extra_connections);
 
-        extra_conn.run(reader, close_rx, transport.clone());
+        extra_conn.run(reader, close_tx, close_rx, transport.clone());
 
         Ok(ConnectionRequestResult {
             success: true,
@@ -629,6 +635,20 @@ impl<T: TspInterface> TspServer<T> {
             })
         }
     }
+
+    /// Close every extra connection. Each one holds the server, and with it the main
+    /// connection, so the main connection stays open until they are closed.
+    fn close_extra_connections(&self) {
+        let handles = mem::take(
+            &mut *self
+                .extra_connections
+                .lock()
+                .expect("extra_connections mutex poisoned"),
+        );
+        for handle in handles.into_values() {
+            let _ = handle.close_tx.send(());
+        }
+    }
 }
 
 /// An extra (IPC) connection. Can handle TSP query requests but cannot
@@ -648,6 +668,7 @@ impl<T: TspInterface> TspExtraConnection<T> {
     fn run(
         self,
         mut reader: MessageReader,
+        close_tx: crossbeam_channel::Sender<()>,
         close_rx: crossbeam_channel::Receiver<()>,
         transport: IpcTransportNames,
     ) {
@@ -722,11 +743,19 @@ impl<T: TspInterface> TspExtraConnection<T> {
                 }
             }
 
-            self.server
+            // The connection may have been closed and a new one opened on the same
+            // transport, so remove the entry only if it is still this connection's.
+            let mut extra_connections = self
+                .server
                 .extra_connections
                 .lock()
-                .expect("extra_connections mutex poisoned")
-                .remove(&transport);
+                .expect("extra_connections mutex poisoned");
+            if extra_connections
+                .get(&transport)
+                .is_some_and(|handle| handle.close_tx.same_channel(&close_tx))
+            {
+                extra_connections.remove(&transport);
+            }
         });
     }
 }
@@ -838,6 +867,7 @@ pub(crate) fn tsp_loop(
             }
         }
 
+        server.close_extra_connections();
         server.inner.stop_background_queues();
         Ok(())
     })

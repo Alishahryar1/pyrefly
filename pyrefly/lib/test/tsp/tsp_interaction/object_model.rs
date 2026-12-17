@@ -501,6 +501,19 @@ impl TestTspClient {
         }
     }
 
+    /// Skip messages until the server drops its end of the connection.
+    pub(crate) fn expect_disconnect(&self) {
+        loop {
+            match self.receiver.recv_timeout(self.timeout) {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("Timeout waiting for the server to close the connection");
+                }
+            }
+        }
+    }
+
     fn expect_message_helper<F>(&self, expected_msg: Message, should_skip: F)
     where
         F: Fn(&Message) -> bool,
