@@ -18,13 +18,13 @@ use pyrefly_lsp_test::LspArgs;
 use pyrefly_lsp_test::object_model::InitializeSettings;
 use pyrefly_lsp_test::object_model::LspInteraction;
 use pyrefly_lsp_test::object_model::LspInteractionArgs;
-use pyrefly_lsp_test::object_model::ServerRequestHandle;
 use pyrefly_lsp_test::object_model::TestTelemetry;
 use pyrefly_util::fs_anyhow::create_dir_all;
 use pyrefly_util::fs_anyhow::write;
 use pyrefly_util::telemetry::TelemetryEventKind;
 use serde_json::json;
 
+use crate::test::lsp::lsp_interaction::util::start_without_initial_configuration_response;
 #[cfg(unix)]
 use crate::test::python_env::TestVenv;
 use crate::test::util::get_test_files_root;
@@ -134,31 +134,6 @@ fn test_invalid_workspace_configuration_response_opens_barrier_with_defaults() {
         .expect("The request should run with default settings");
 
     interaction.shutdown().expect("Failed to shutdown");
-}
-
-/// Starts a server whose client supports `workspace/configuration`, and
-/// returns the initial configuration request without answering it.
-fn start_without_initial_configuration_response<'a>(
-    interaction: &'a LspInteraction,
-    scope_uri: &Uri,
-) -> ServerRequestHandle<'a, ConfigurationRequest> {
-    let settings = InitializeSettings {
-        workspace_folders: Some(vec![("test".to_owned(), scope_uri.clone())]),
-        configuration: Some(None),
-        ..Default::default()
-    };
-    interaction
-        .client
-        .send_initialize(interaction.client.get_initialize_params(&settings));
-    interaction
-        .client
-        .expect_any_message()
-        .expect("Failed to initialize");
-    interaction.client.send_initialized();
-    interaction
-        .client
-        .expect_configuration_request(Some(vec![scope_uri]))
-        .expect("Failed to receive configuration request")
 }
 
 #[test]

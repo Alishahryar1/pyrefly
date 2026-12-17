@@ -11,11 +11,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::Receiver;
+use lsp_types::ConfigurationRequest;
 use lsp_types::Definition;
 use lsp_types::DefinitionResponse;
 use lsp_types::Location;
 use lsp_types::TypeDefinitionResponse;
+use lsp_types::Uri;
+use pyrefly_lsp_test::object_model::InitializeSettings;
+use pyrefly_lsp_test::object_model::LspInteraction;
 use pyrefly_lsp_test::object_model::RecordedTelemetryEvent;
+use pyrefly_lsp_test::object_model::ServerRequestHandle;
 use pyrefly_util::telemetry::TelemetryEventKind;
 
 use crate::module::bundled::BundledStub;
@@ -156,4 +161,29 @@ pub(crate) fn wait_for_disk_invalidation(telemetry_events: &Receiver<Arc<Recorde
             return;
         }
     }
+}
+
+/// Starts a server whose client supports `workspace/configuration`, and
+/// returns the initial configuration request without answering it.
+pub(crate) fn start_without_initial_configuration_response<'a>(
+    interaction: &'a LspInteraction,
+    scope_uri: &Uri,
+) -> ServerRequestHandle<'a, ConfigurationRequest> {
+    let settings = InitializeSettings {
+        workspace_folders: Some(vec![("test".to_owned(), scope_uri.clone())]),
+        configuration: Some(None),
+        ..Default::default()
+    };
+    interaction
+        .client
+        .send_initialize(interaction.client.get_initialize_params(&settings));
+    interaction
+        .client
+        .expect_any_message()
+        .expect("Failed to initialize");
+    interaction.client.send_initialized();
+    interaction
+        .client
+        .expect_configuration_request(Some(vec![scope_uri]))
+        .expect("Failed to receive configuration request")
 }

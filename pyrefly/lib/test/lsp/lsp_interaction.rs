@@ -57,6 +57,7 @@ mod provide_type;
 mod references;
 mod references_cancellation;
 mod rename;
+mod request_queue;
 mod safe_delete_file;
 mod selection_range;
 mod semantic_tokens;
