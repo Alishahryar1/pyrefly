@@ -100,8 +100,15 @@ struct MypySection {
 }
 
 #[derive(Deserialize)]
+struct DjangoStubsSection {
+    django_settings_module: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct Tool {
     mypy: Option<MypySection>,
+    #[serde(rename = "django-stubs")]
+    django_stubs: Option<DjangoStubsSection>,
 }
 
 #[derive(Deserialize)]
@@ -115,10 +122,11 @@ struct MypyNotFoundError {}
 
 /// Convert a pyproject.toml file to an Ini object that can be used with the existing ConfigOptionMigrater implementations
 fn pyproject_to_ini(raw_file: &str) -> anyhow::Result<Ini> {
-    let mypy = toml::from_str::<PyProject>(raw_file)?
+    let tool = toml::from_str::<PyProject>(raw_file)?
         .tool
-        .and_then(|t| t.mypy)
         .ok_or(MypyNotFoundError {})?;
+    let mypy = tool.mypy.ok_or(MypyNotFoundError {})?;
+    let django_stubs = tool.django_stubs;
 
     let mut default = IniDefault::default();
     default.multiline = true;
@@ -288,6 +296,14 @@ fn pyproject_to_ini(raw_file: &str) -> anyhow::Result<Ini> {
         }
     }
 
+    if let Some(settings) = django_stubs.and_then(|d| d.django_settings_module) {
+        ini.set(
+            "mypy.plugins.django-stubs",
+            "django_settings_module",
+            Some(settings),
+        );
+    }
+
     Ok(ini)
 }
 
@@ -304,6 +320,7 @@ pub(crate) fn parse_pyproject_config(raw_file: &str) -> anyhow::Result<ConfigFil
 mod tests {
     use std::path::PathBuf;
 
+    use pyrefly_python::module_name::ModuleName;
     use pyrefly_python::module_path::ModulePath;
     use pyrefly_python::sys_info::PythonPlatform;
     use pyrefly_util::globs::Globs;
@@ -590,6 +607,22 @@ fake_field = "foo"
         let mut cfg = parse_pyproject_config(src)?;
         cfg.configure();
         assert!(cfg.sub_configs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_migrate_django_settings_module() -> anyhow::Result<()> {
+        let src = r#"[tool.mypy]
+plugins = ["mypy_django_plugin.main"]
+
+[tool.django-stubs]
+django_settings_module = "myproject.settings"
+"#;
+        let cfg = parse_pyproject_config(src)?;
+        assert_eq!(
+            cfg.django_settings_module,
+            Some(ModuleName::from_str("myproject.settings"))
+        );
         Ok(())
     }
 }

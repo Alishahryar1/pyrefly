@@ -13,6 +13,7 @@ use configparser::ini::IniDefault;
 
 use crate::config::ConfigFile;
 use crate::migration::config_option_migrater::ConfigOptionMigrater;
+use crate::migration::django_settings_module::DjangoSettingsModuleConfig;
 use crate::migration::error_codes::ErrorCodes;
 use crate::migration::ignore_missing_imports::IgnoreMissingImports;
 use crate::migration::project_excludes::ProjectExcludes;
@@ -56,6 +57,7 @@ pub(crate) fn migrate_mypy_ini(config: &Ini) -> ConfigFile {
         Box::new(ErrorCodes),
         Box::new(SubConfigs),
         Box::new(UntypedDefBehaviorConfig),
+        Box::new(DjangoSettingsModuleConfig),
     ];
     for option in config_options {
         // Ignore errors for now, we can use this in the future if we want to print out error messages or use for logging purpose
@@ -68,6 +70,7 @@ pub(crate) fn migrate_mypy_ini(config: &Ini) -> ConfigFile {
 mod tests {
     use std::path::PathBuf;
 
+    use pyrefly_python::module_name::ModuleName;
     use pyrefly_python::sys_info::PythonPlatform;
     use pyrefly_util::fs_anyhow;
     use pyrefly_util::globs::Globs;
@@ -169,6 +172,26 @@ unknown_option = True
         let default = ConfigFile::default();
         assert_eq!(cfg.project_includes, default.project_includes);
         assert_eq!(cfg.project_excludes, default.project_excludes);
+        Ok(())
+    }
+
+    #[test]
+    fn test_migrate_django_settings_module() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let input_path = tmp.path().join("mypy.ini");
+        let mypy = r#"[mypy]
+plugins = mypy_django_plugin.main
+
+[mypy.plugins.django-stubs]
+django_settings_module = "myproject.settings"
+"#;
+        fs_anyhow::write(&input_path, mypy)?;
+
+        let cfg = parse_mypy_config(&input_path)?;
+        assert_eq!(
+            cfg.django_settings_module,
+            Some(ModuleName::from_str("myproject.settings"))
+        );
         Ok(())
     }
 }
