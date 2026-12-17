@@ -1707,23 +1707,37 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    pub(crate) fn has_named_tuple_iter_override(&self, cls: &ClassType) -> bool {
-        if self
-            .get_metadata_for_class(cls.class_object())
-            .named_tuple_metadata()
-            .is_none()
-        {
-            return false;
+    /// Whether `cls` gets `__iter__` from a class that isn't a known builtin such as `tuple`,
+    /// `list` or the typeshed base of a `NamedTuple`. For those, the element type that the
+    /// `Iterable` base gives is the one that `__iter__` returns, so iteration doesn't call it.
+    pub(crate) fn has_iter_override(&self, cls: &ClassType) -> bool {
+        self.get_non_synthesized_class_member_and_defining_class(cls.class_object(), &dunder::ITER)
+            .is_some_and(|iter_method| iter_method.defining_class.known().is_none())
+    }
+
+    /// The element type from calling an overridden `__iter__` with no arguments, or `None` if the
+    /// call has a hard error (e.g. a metaclass `__iter__` whose `self` is annotated `type[...]`) or
+    /// doesn't return an iterator; iteration then falls back to the `Iterable` base and
+    /// `__getitem__`. The call is not recorded for hover, and its errors are dropped, since the
+    /// iterable is not an argument the user wrote.
+    fn iterate_with_iter_override(&self, iterable: &Type, range: TextRange) -> Option<Type> {
+        let call_errors = self.error_collector();
+        let iter_ty = self.without_tracing(|| {
+            self.call_magic_dunder_method(
+                iterable,
+                &dunder::ITER,
+                range,
+                &[],
+                &[],
+                &call_errors,
+                None,
+                false,
+            )
+        })?;
+        if call_errors.len_hard() > 0 {
+            return None;
         }
-        let Some(iter_method) = self
-            .get_non_synthesized_class_member_and_defining_class(cls.class_object(), &dunder::ITER)
-        else {
-            return false;
-        };
-        !matches!(
-            iter_method.defining_class.known(),
-            Some(KnownClass::Tuple | KnownClass::TypeshedNamedTupleFallback)
-        )
+        self.unwrap_iterator(&iter_ty)
     }
 
     /// Given an `iterable` type, determine the iteration type; this is the type
@@ -1746,6 +1760,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 |ctx| ctx(),
             )
         };
+        if let Type::ClassType(cls) | Type::SelfType(cls) = iterable
+            && let Some(generator) = self.as_superclass(cls, self.stdlib.generator_object())
+            && let [_, send_ty, _] = generator.targs().as_slice()
+            && !self.is_subset_eq(&Type::None, send_ty)
+        {
+            // Iteration resumes the generator with `None`, not an explicit send value.
+            self.error(
+                errors,
+                range,
+                ErrorKind::NotIterable,
+                format!(
+                    "Cannot iterate over `{}` because its send type `{}` does not accept `None`",
+                    self.display(iterable.clone()),
+                    self.display(send_ty.clone()),
+                ),
+            );
+        }
         match iterable {
             Type::ClassType(_) | Type::SelfType(_) | Type::ClassDef(_) | Type::Type(_)
                 if self.is_iteration_disabled(iterable) =>
@@ -1758,28 +1789,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ))]
             }
             Type::ClassType(cls) | Type::SelfType(cls)
-                if self.has_named_tuple_iter_override(cls) =>
+                if self.has_iter_override(cls)
+                    && let Some(ty) = self.iterate_with_iter_override(iterable, range) =>
             {
-                let ty = self
-                    .call_magic_dunder_method(
-                        iterable,
-                        &dunder::ITER,
-                        range,
-                        &[],
-                        &[],
-                        errors,
-                        Some(&context),
-                        true,
-                    )
-                    .and_then(|iter_ty| self.unwrap_iterable(&iter_ty))
-                    .unwrap_or_else(|| {
-                        self.error(
-                            errors,
-                            range,
-                            ErrorKind::NotIterable,
-                            context().format(self),
-                        )
-                    });
                 vec![Iterable::OfType(ty)]
             }
             Type::ClassType(cls) | Type::SelfType(cls)
@@ -1858,23 +1870,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 vec![iterable]
             }
             _ => {
-                if let Type::ClassType(cls) | Type::SelfType(cls) = iterable
-                    && let Some(generator) = self.as_superclass(cls, self.stdlib.generator_object())
-                    && let [_, send_ty, _] = generator.targs().as_slice()
-                    && !self.is_subset_eq(&Type::None, send_ty)
-                {
-                    // Iteration resumes the generator with `None`, not an explicit send value.
-                    self.error(
-                        errors,
-                        range,
-                        ErrorKind::NotIterable,
-                        format!(
-                            "Cannot iterate over `{}` because its send type `{}` does not accept `None`",
-                            self.display(iterable.clone()),
-                            self.display(send_ty.clone()),
-                        ),
-                    );
-                }
                 let ty = self
                     .unwrap_iterable(iterable)
                     .or_else(|| {

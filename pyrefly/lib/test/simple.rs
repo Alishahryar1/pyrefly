@@ -1265,7 +1265,6 @@ def f(x: Iterable[int]):
 
 // https://github.com/pyrefly-org/pyrefly/issues/5570
 testcase!(
-    bug = "The loop should use the overridden `__iter__` and give `int`",
     test_iterable_subclass_overrides_iter,
     r#"
 from typing import Iterable, Iterator, assert_type
@@ -1273,7 +1272,7 @@ class B(Iterable[object]):
     def __iter__(self) -> Iterator[int]: ...
 def f(b: B):
     for y in b:
-        assert_type(y, object)
+        assert_type(y, int)
 "#,
 );
 

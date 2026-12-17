@@ -336,6 +336,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Warning: this returns `Some` if the type is `Any` or a class that extends `Any`
+    pub(crate) fn unwrap_iterator(&self, ty: &Type) -> Option<Type> {
+        let elem_ty = self.fresh_var();
+        let iterator_ty = self
+            .heap
+            .mk_class_type(self.stdlib.iterator(elem_ty.to_type(self.heap)));
+        if self.is_subset_eq(ty, &iterator_ty) {
+            Some(self.resolve_var(ty, elem_ty))
+        } else {
+            None
+        }
+    }
+
+    /// Warning: this returns `Some` if the type is `Any` or a class that extends `Any`
     pub(crate) fn unwrap_async_iterable(&self, ty: &Type) -> Option<Type> {
         let iter_ty = self.fresh_var();
         let iterable_ty = self
