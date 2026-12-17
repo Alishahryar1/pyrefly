@@ -25,7 +25,7 @@ ruff_text_size = "0.0.24"
 starlark_map = "0.14.2"
 static_assertions = "1.1.0"
 vec1 = { version = "1.12.1", features = ["serde"] }
-xxhash-rust = { version = "0.8.19", features = ["xxh64"] }
+xxhash-rust = { version = "0.8.21", features = ["xxh64"] }
 
 [lints]
 workspace = true
