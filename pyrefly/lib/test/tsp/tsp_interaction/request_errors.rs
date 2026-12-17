@@ -106,3 +106,29 @@ fn test_tsp_malformed_params_return_invalid_params() {
 
     tsp.shutdown();
 }
+
+/// An event that fails, here an edit to a file that was never opened, is logged and
+/// the server keeps serving later requests.
+#[test]
+fn test_failed_event_does_not_stop_the_server() {
+    let test_files = get_test_files_root();
+    let root = test_files.path().join("tsp_unopened_files");
+    let mut tsp = TspInteraction::new();
+    tsp.set_root(root.clone());
+    tsp.initialize(Default::default());
+    tsp.server.did_change("main.py", "import helper\n", 2);
+
+    tsp.server.send_message(Message::Request(Request {
+        id: RequestId::from(2),
+        method: "textDocument/hover".to_owned(),
+        params: serde_json::json!({
+            "textDocument": { "uri": Uri::from_file_path(root.join("main.py")).unwrap().to_string() },
+            "position": { "line": 5, "character": 7 },
+        }),
+        activity_key: None,
+    }));
+
+    let response = tsp.client.receive_response_skip_notifications();
+    assert_eq!(response.id, RequestId::from(2));
+    tsp.shutdown();
+}

@@ -38,6 +38,7 @@ use pyrefly_util::telemetry::Telemetry;
 use pyrefly_util::telemetry::TelemetryEvent;
 use pyrefly_util::telemetry::TelemetryEventKind;
 use serde::Serialize;
+use tracing::error;
 use tracing::info;
 use tracing::warn;
 
@@ -772,8 +773,7 @@ pub(crate) fn tsp_loop(
     let main_sender = server.inner.sender().clone();
 
     std::thread::scope(|scope| {
-        scope.spawn(|| server.inner.run_recheck_queue(telemetry));
-        scope.spawn(|| server.inner.run_sourcedb_queue(telemetry));
+        scope.spawn(|| server.inner.run_background_queues(telemetry));
 
         scope.spawn(|| {
             server.inner.dispatch_lsp_events(&mut reader);
@@ -820,8 +820,8 @@ pub(crate) fn tsp_loop(
             );
             let process_duration =
                 event_telemetry.finish_and_record(telemetry, result.as_ref().err());
-            match result? {
-                ProcessEvent::Continue => {
+            match result {
+                Ok(ProcessEvent::Continue) => {
                     info!(
                         "Type server processed event `{}` in {:.2}s ({:.2}s waiting)",
                         event_description,
@@ -829,12 +829,16 @@ pub(crate) fn tsp_loop(
                         queue_duration.as_secs_f32()
                     );
                 }
-                ProcessEvent::Exit => break,
+                Ok(ProcessEvent::Exit) => break,
+                // Returning here would skip stopping the background queues, and the
+                // scope would wait for them forever.
+                Err(e) => {
+                    error!("Error processing event `{}`: {:?}", event_description, e);
+                }
             }
         }
 
-        server.inner.stop_recheck_queue();
-        server.inner.stop_sourcedb_queue();
+        server.inner.stop_background_queues();
         Ok(())
     })
 }

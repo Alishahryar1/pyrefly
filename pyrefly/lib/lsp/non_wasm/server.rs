@@ -24,6 +24,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -477,17 +478,10 @@ pub(crate) trait TspInterface: Send + Sync + 'static {
 
     fn pending_watched_file_changes(&self) -> &Mutex<Vec<FileEvent>>;
 
-    /// Get access to the recheck queue for async task processing
-    fn run_recheck_queue(&self, telemetry: &dyn Telemetry);
+    /// Run the background queues until `stop_background_queues` is called.
+    fn run_background_queues(&self, telemetry: &dyn Telemetry);
 
-    fn stop_recheck_queue(&self);
-
-    /// Drain the queue that rebuilds the build system's source database. Without
-    /// it, opening a file only queues the rebuild, so imports resolved through the
-    /// build system fall back to search-path heuristics.
-    fn run_sourcedb_queue(&self, telemetry: &dyn Telemetry);
-
-    fn stop_sourcedb_queue(&self);
+    fn stop_background_queues(&self);
 
     fn dispatch_lsp_events(&self, reader: &mut MessageReader);
 
@@ -1935,22 +1929,7 @@ pub(crate) fn lsp_loop(
                 )
             })
             .expect("failed to spawn LSP event loop thread");
-        scope.spawn(|| {
-            server.recheck_queue.run_until_stopped(&server, telemetry);
-        });
-        scope.spawn(|| {
-            server
-                .find_reference_queue
-                .run_until_stopped(&server, telemetry);
-        });
-        if server.supports_references_code_lens() {
-            scope.spawn(|| {
-                server.code_lens_queue.run_until_stopped(&server, telemetry);
-            });
-        }
-        scope.spawn(|| {
-            server.sourcedb_queue.run_until_stopped(&server, telemetry);
-        });
+        scope.spawn(|| server.run_background_queues(telemetry));
         // Run dispatch on the main thread. This reads from the LSP connection
         // and routes messages into the LspQueue.
         dispatch_lsp_events(&server, &mut reader);
@@ -3473,6 +3452,29 @@ impl Server {
         };
 
         telemetry.set_file_stats(TelemetryFileStats { uri, config_root });
+    }
+
+    /// Run every background queue that requests and notifications can enqueue work on,
+    /// until `stop_background_queues` is called. A queue that is not running leaves
+    /// its requests unanswered, so the language server and the type server share
+    /// this list.
+    fn run_background_queues(&self, telemetry: &dyn Telemetry) {
+        thread::scope(|scope| {
+            scope.spawn(|| self.recheck_queue.run_until_stopped(self, telemetry));
+            scope.spawn(|| self.find_reference_queue.run_until_stopped(self, telemetry));
+            if self.supports_references_code_lens() {
+                scope.spawn(|| self.code_lens_queue.run_until_stopped(self, telemetry));
+            }
+            scope.spawn(|| self.sourcedb_queue.run_until_stopped(self, telemetry));
+        });
+    }
+
+    /// Make `run_background_queues` return once each queue finishes its current task.
+    fn stop_background_queues(&self) {
+        self.recheck_queue.stop();
+        self.find_reference_queue.stop();
+        self.code_lens_queue.stop();
+        self.sourcedb_queue.stop();
     }
 
     fn send_response(&self, x: Response) {
@@ -7919,20 +7921,12 @@ impl TspInterface for Server {
         dispatch_lsp_events(self, reader);
     }
 
-    fn run_recheck_queue(&self, telemetry: &dyn Telemetry) {
-        self.recheck_queue.run_until_stopped(self, telemetry);
+    fn run_background_queues(&self, telemetry: &dyn Telemetry) {
+        Server::run_background_queues(self, telemetry);
     }
 
-    fn stop_recheck_queue(&self) {
-        self.recheck_queue.stop();
-    }
-
-    fn run_sourcedb_queue(&self, telemetry: &dyn Telemetry) {
-        self.sourcedb_queue.run_until_stopped(self, telemetry);
-    }
-
-    fn stop_sourcedb_queue(&self) {
-        self.sourcedb_queue.stop();
+    fn stop_background_queues(&self) {
+        Server::stop_background_queues(self);
     }
 
     fn process_event<'a>(
