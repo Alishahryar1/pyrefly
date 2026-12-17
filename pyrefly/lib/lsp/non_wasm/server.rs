@@ -3490,8 +3490,12 @@ impl Server {
             params: serde_json::to_value(params).unwrap(),
             activity_key: None,
         };
-        self.connection.send(Message::Request(request.clone()));
-        self.outgoing_requests.lock().insert(id.clone(), request);
+        // Register before sending: the response can arrive, and be looked up by the main
+        // loop, before a send from another thread returns.
+        self.outgoing_requests
+            .lock()
+            .insert(id.clone(), request.clone());
+        self.connection.send(Message::Request(request));
         id
     }
 
