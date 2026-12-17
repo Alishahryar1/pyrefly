@@ -1040,14 +1040,19 @@ fn type_parameter_defaults(c: &mut Criterion) {
         let code = Arc::new(FileContents::from_source(defaulted_type_params(
             300, errors,
         )));
-        assert_eq!(
-            check_module(code.dupe(), "bench", BENCH_FILE),
-            expected_errors,
-            "{name}"
+        group.bench_function(
+            name,
+            checked(
+                || {
+                    assert_eq!(
+                        check_module(code.dupe(), "bench", BENCH_FILE),
+                        expected_errors,
+                        "{name}"
+                    )
+                },
+                || check_module(code.dupe(), "bench", BENCH_FILE),
+            ),
         );
-        group.bench_function(name, |b| {
-            b.iter(|| check_module(code.dupe(), "bench", BENCH_FILE))
-        });
     }
     group.finish();
 }
