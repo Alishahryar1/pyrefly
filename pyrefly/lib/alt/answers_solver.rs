@@ -1048,8 +1048,7 @@ impl CalcStack {
         let scc_stack = self.scc_stack.borrow();
         let top_scc = scc_stack.last()?;
         let node_state = top_scc.node_state.get(target)?;
-        let has_previous_answer = top_scc.iterative.answers.get_previous(target).is_some();
-        Some(node_state.kind(has_previous_answer))
+        Some(node_state.kind(|| top_scc.iterative.answers.get_previous(target).is_some()))
     }
 
     /// Convert an `SccNodeStateKind` into the appropriate `BindingAction`.
@@ -1541,13 +1540,14 @@ enum SccNodeStateKind {
 
 impl SccNodeState {
     /// Compute the lightweight summary kind from this state plus whether a
-    /// previous answer exists for the same node.
-    pub(crate) fn kind(&self, has_previous_answer: bool) -> SccNodeStateKind {
+    /// previous answer exists for the same node. Only the `InProgress` state
+    /// depends on the previous answer, so only it calls `has_previous_answer`.
+    pub(crate) fn kind(&self, has_previous_answer: impl FnOnce() -> bool) -> SccNodeStateKind {
         match self {
             SccNodeState::Fresh => SccNodeStateKind::Fresh,
             SccNodeState::HasPlaceholder(_) => SccNodeStateKind::InProgressWithPlaceholder,
             SccNodeState::InProgress => {
-                if has_previous_answer {
+                if has_previous_answer() {
                     SccNodeStateKind::InProgressWithPreviousAnswer
                 } else {
                     SccNodeStateKind::InProgressCold
@@ -5351,6 +5351,38 @@ mod scc_tests {
 
         // Should keep the minimum bottom_pos_inclusive
         assert_eq!(merged.bottom_pos_inclusive, 2);
+    }
+
+    #[test]
+    fn test_node_state_kind_asks_for_previous_answer_only_in_progress() {
+        let asked = Cell::new(0);
+        let has_previous_answer = |answer: bool| {
+            asked.set(asked.get() + 1);
+            answer
+        };
+        assert_eq!(
+            SccNodeState::Fresh.kind(|| has_previous_answer(true)),
+            SccNodeStateKind::Fresh
+        );
+        assert_eq!(
+            SccNodeState::HasPlaceholder(Var::ZERO).kind(|| has_previous_answer(true)),
+            SccNodeStateKind::InProgressWithPlaceholder
+        );
+        assert_eq!(
+            done_for_test().kind(|| has_previous_answer(true)),
+            SccNodeStateKind::Done
+        );
+        assert_eq!(asked.get(), 0, "only an InProgress state asks");
+
+        assert_eq!(
+            SccNodeState::InProgress.kind(|| has_previous_answer(true)),
+            SccNodeStateKind::InProgressWithPreviousAnswer
+        );
+        assert_eq!(
+            SccNodeState::InProgress.kind(|| has_previous_answer(false)),
+            SccNodeStateKind::InProgressCold
+        );
+        assert_eq!(asked.get(), 2);
     }
 
     #[test]
