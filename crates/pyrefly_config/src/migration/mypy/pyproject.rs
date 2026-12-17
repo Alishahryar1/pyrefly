@@ -10,9 +10,11 @@ use configparser::ini::IniDefault;
 use serde::Deserialize;
 use serde_with::OneOrMany;
 use serde_with::serde_as;
+use toml::Value;
 
 use crate::config::ConfigFile;
 use crate::migration::mypy::ini::migrate_mypy_ini;
+use crate::migration::mypy::parse_django_settings_module;
 
 // A pyproject.toml Mypy config differs a bit from the INI format:
 // - The [mypy] section is written as [tool.mypy]
@@ -100,15 +102,11 @@ struct MypySection {
 }
 
 #[derive(Deserialize)]
-struct DjangoStubsSection {
-    django_settings_module: Option<String>,
-}
-
-#[derive(Deserialize)]
 struct Tool {
     mypy: Option<MypySection>,
+    // A malformed plugin option must not invalidate the mypy section.
     #[serde(rename = "django-stubs")]
-    django_stubs: Option<DjangoStubsSection>,
+    django_stubs: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -120,14 +118,8 @@ struct PyProject {
 #[error("No [tool.mypy] section found in pyproject.toml")]
 struct MypyNotFoundError {}
 
-/// Convert a pyproject.toml file to an Ini object that can be used with the existing ConfigOptionMigrater implementations
-fn pyproject_to_ini(raw_file: &str) -> anyhow::Result<Ini> {
-    let tool = toml::from_str::<PyProject>(raw_file)?
-        .tool
-        .ok_or(MypyNotFoundError {})?;
-    let mypy = tool.mypy.ok_or(MypyNotFoundError {})?;
-    let django_stubs = tool.django_stubs;
-
+/// Convert the core mypy options to the shared INI representation used for migration.
+fn mypy_to_ini(mypy: MypySection) -> Ini {
     let mut default = IniDefault::default();
     default.multiline = true;
     let mut ini = Ini::new_from_defaults(default);
@@ -296,15 +288,7 @@ fn pyproject_to_ini(raw_file: &str) -> anyhow::Result<Ini> {
         }
     }
 
-    if let Some(settings) = django_stubs.and_then(|d| d.django_settings_module) {
-        ini.set(
-            "mypy.plugins.django-stubs",
-            "django_settings_module",
-            Some(settings),
-        );
-    }
-
-    Ok(ini)
+    ini
 }
 
 /// Join a vector of strings with commas
@@ -313,7 +297,18 @@ fn join_strings(strings: &[String]) -> String {
 }
 
 pub(crate) fn parse_pyproject_config(raw_file: &str) -> anyhow::Result<ConfigFile> {
-    Ok(migrate_mypy_ini(&pyproject_to_ini(raw_file)?))
+    let tool = toml::from_str::<PyProject>(raw_file)?
+        .tool
+        .ok_or(MypyNotFoundError {})?;
+    let mypy = tool.mypy.ok_or(MypyNotFoundError {})?;
+    let mut cfg = migrate_mypy_ini(&mypy_to_ini(mypy));
+    cfg.django_settings_module = tool
+        .django_stubs
+        .as_ref()
+        .and_then(|section| section.get("django_settings_module"))
+        .and_then(Value::as_str)
+        .and_then(parse_django_settings_module);
+    Ok(cfg)
 }
 
 #[cfg(test)]
@@ -627,7 +622,7 @@ django_settings_module = "myproject.settings"
     }
 
     #[test]
-    fn test_migrate_non_string_django_settings_module() {
+    fn test_migrate_non_string_django_settings_module() -> anyhow::Result<()> {
         let src = r#"[tool.mypy]
 files = ["src"]
 plugins = ["mypy_django_plugin.main"]
@@ -635,8 +630,10 @@ plugins = ["mypy_django_plugin.main"]
 [tool.django-stubs]
 django_settings_module = false
 "#;
-        // The plugin option should not prevent migration of `files`.
-        assert!(parse_pyproject_config(src).is_err());
+        let cfg = parse_pyproject_config(src)?;
+        assert_eq!(cfg.project_includes, Globs::new(vec!["src".to_owned()])?);
+        assert_eq!(cfg.django_settings_module, None);
+        Ok(())
     }
 
     #[test]
@@ -648,11 +645,7 @@ plugins = ["mypy_django_plugin.main"]
 django_settings_module = '"myproject.settings"'
 "#;
         let cfg = parse_pyproject_config(src)?;
-        // The inner quotes are part of the TOML value, not INI quoting.
-        assert_eq!(
-            cfg.django_settings_module,
-            Some(ModuleName::from_str("myproject.settings"))
-        );
+        assert_eq!(cfg.django_settings_module, None);
         Ok(())
     }
 }

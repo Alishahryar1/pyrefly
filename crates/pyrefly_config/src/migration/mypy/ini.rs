@@ -13,9 +13,9 @@ use configparser::ini::IniDefault;
 
 use crate::config::ConfigFile;
 use crate::migration::config_option_migrater::ConfigOptionMigrater;
-use crate::migration::django_settings_module::DjangoSettingsModuleConfig;
 use crate::migration::error_codes::ErrorCodes;
 use crate::migration::ignore_missing_imports::IgnoreMissingImports;
+use crate::migration::mypy::parse_django_settings_module;
 use crate::migration::project_excludes::ProjectExcludes;
 use crate::migration::project_includes::ProjectIncludes;
 use crate::migration::python_interpreter::PythonInterpreter;
@@ -37,7 +37,11 @@ pub(crate) fn parse_mypy_config(ini_path: &Path) -> anyhow::Result<ConfigFile> {
         .map_err(|e| anyhow::anyhow!(e))
         .with_context(|| format!("While trying to read mypy config at {}", ini_path.display()))?;
 
-    Ok(migrate_mypy_ini(&config))
+    let mut cfg = migrate_mypy_ini(&config);
+    cfg.django_settings_module = config
+        .get("mypy.plugins.django-stubs", "django_settings_module")
+        .and_then(|raw| parse_django_settings_module(raw.trim().trim_matches(['\'', '"'])));
+    Ok(cfg)
 }
 
 /// Builds a Pyrefly config from a mypy config in INI form.
@@ -57,7 +61,6 @@ pub(crate) fn migrate_mypy_ini(config: &Ini) -> ConfigFile {
         Box::new(ErrorCodes),
         Box::new(SubConfigs),
         Box::new(UntypedDefBehaviorConfig),
-        Box::new(DjangoSettingsModuleConfig),
     ];
     for option in config_options {
         // Ignore errors for now, we can use this in the future if we want to print out error messages or use for logging purpose

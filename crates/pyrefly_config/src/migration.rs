@@ -6,7 +6,6 @@
  */
 
 mod config_option_migrater;
-mod django_settings_module;
 mod error_codes;
 mod ignore_missing_imports;
 mod mypy;
