@@ -96,6 +96,88 @@ if sys.platform == "win32":
     assert!(report.contains("platform: "), "{report}");
 }
 
+#[test]
+fn goto_def_after_del_of_attribute() {
+    let code = r#"
+class Foo:
+    def bar(self) -> None:
+        self.a = 1
+        del self.a
+        self.b = 2
+#       ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(!report.contains("Definition Result: None"), "{report}");
+    assert!(
+        report.contains("3 |     def bar(self) -> None:\n                ^^^^"),
+        "{report}"
+    );
+}
+
+#[test]
+fn goto_def_after_finally_that_assigns_attribute() {
+    let code = r#"
+class Foo:
+    def bar(self) -> None:
+        try:
+            print(1)
+        finally:
+            self.a = 1
+        print(self)
+#             ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(!report.contains("Definition Result: None"), "{report}");
+    assert!(
+        report.contains("3 |     def bar(self) -> None:\n                ^^^^"),
+        "{report}"
+    );
+}
+
+#[test]
+fn goto_def_of_name_first_bound_in_loop() {
+    let code = r#"
+def f(xs: list[int]) -> None:
+    for x in xs:
+        if x == 1:
+            foo = x
+        else:
+            print(foo)
+#                 ^
+for y in [1, 2]:
+    if y == 1:
+        bar = y
+    elif y == 2:
+        baz = y
+print(baz)
+#     ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(&[("main", code)], get_test_report);
+    assert!(!report.contains("Definition Result: None"), "{report}");
+    assert!(
+        report.contains("5 |             foo = x\n                ^^^"),
+        "{report}"
+    );
+    assert!(
+        report.contains("13 |         baz = y\n             ^^^"),
+        "{report}"
+    );
+}
+
+#[test]
+fn goto_def_of_type_alias_in_type_alias() {
+    let code = r#"
+type Foo = int
+type Bar = list[Foo]
+#               ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(
+        report.contains("2 | type Foo = int\n         ^^^"),
+        "{report}"
+    );
+}
+
 fn get_test_report_do_not_jump_through_renamed_import(
     state: &State,
     handle: &Handle,

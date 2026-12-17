@@ -26,6 +26,7 @@ use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
+use starlark_map::Hashed;
 use starlark_map::small_map::SmallMap;
 use starlark_map::smallmap;
 
@@ -35,6 +36,8 @@ use crate::binding::binding::BindingClass;
 use crate::binding::binding::ClassBinding;
 use crate::binding::binding::ImportAlias;
 use crate::binding::binding::Key;
+use crate::binding::binding::KeyTypeAlias;
+use crate::binding::binding::Keyed;
 use crate::binding::bindings::Bindings;
 use crate::binding::narrow::identifier_and_chain_for_expr;
 use crate::binding::narrow::identifier_and_chain_prefix_for_expr;
@@ -84,6 +87,7 @@ pub(crate) fn find_definition_key_from(bindings: &Bindings, idx: Idx<Key>) -> Op
     let mut gas = KEY_TO_DEFINITION_INITIAL_GAS;
     let mut current_idx = idx;
     // The read of the name an assignment to an attribute or item of it starts from.
+    let is_empty_phi = |idx: Idx<Key>| matches!(bindings.get(idx), Binding::Phi(_, branches, _) if branches.is_empty());
     let base_read_of_assign_target = |expr: &Expr| {
         let id = identifier_and_chain_for_expr(expr)
             .map(|(id, _)| id)
@@ -102,10 +106,16 @@ pub(crate) fn find_definition_key_from(bindings: &Bindings, idx: Idx<Key>) -> Op
             _ => {}
         }
         match bindings.get(current_idx) {
-            // TypeAliasRef is a terminal binding — the name directly references
-            // another type alias. Treat it as a definition for IDE purposes.
-            Binding::TypeAliasRef(..) => {
-                return Some(current_key);
+            // A reference to a type alias goes to the alias's definition.
+            Binding::TypeAliasRef(alias) => {
+                return bindings
+                    .key_to_idx_hashed_opt(Hashed::new(&Key::Definition(
+                        ShortIdentifier::from_text_range(KeyTypeAlias::range_with(
+                            alias.key_type_alias,
+                            bindings,
+                        )),
+                    )))
+                    .map(|idx| bindings.idx_to_key(idx));
             }
             Binding::IterableValueComprehension(..) | Binding::IterableValueLoop(..) => {
                 return Some(current_key);
@@ -116,7 +126,18 @@ pub(crate) fn find_definition_key_from(bindings: &Bindings, idx: Idx<Key>) -> Op
             binding if let Some(k) = binding.forward_target() => {
                 current_idx = k;
             }
-            Binding::LoopPhi(phi) => current_idx = phi.entering,
+            Binding::LoopPhi(phi) => {
+                current_idx = if is_empty_phi(phi.entering)
+                    && let Some(branch) = phi.branches.iter().find(|branch| !is_empty_phi(**branch))
+                {
+                    *branch
+                } else {
+                    phi.entering
+                }
+            }
+            // A value after `finally` with the narrows of the attributes the `finally` body
+            // assigns forgotten is the value before it.
+            Binding::ClearFacets(cleared) => current_idx = cleared.0,
             // A value that a join takes only where its path is live is defined where the value is.
             Binding::Gated(x) => current_idx = x.1,
             // A `Key::ModuleAlias` binding's `prev` leads back to the original
@@ -126,8 +147,14 @@ pub(crate) fn find_definition_key_from(bindings: &Bindings, idx: Idx<Key>) -> Op
                 gas.restore();
                 current_idx = prev;
             }
-            Binding::Phi(_, branches, _) if !branches.is_empty() => {
-                current_idx = branches[0].value_key
+            // A branch that holds no value, such as a name unset where a loop starts, leads to no
+            // definition, so the walk takes the first branch that holds one.
+            Binding::Phi(_, branches, _)
+                if let Some(branch) = branches
+                    .iter()
+                    .find(|branch| !is_empty_phi(branch.value_key)) =>
+            {
+                current_idx = branch.value_key
             }
             Binding::AssignToSubscript(x)
                 if let Some(idx) = base_read_of_assign_target(&Expr::Subscript(x.0.clone())) =>
@@ -136,6 +163,13 @@ pub(crate) fn find_definition_key_from(bindings: &Bindings, idx: Idx<Key>) -> Op
             }
             Binding::AssignToAttribute(x)
                 if let Some(idx) = base_read_of_assign_target(&Expr::Attribute(x.attr.clone())) =>
+            {
+                current_idx = idx;
+            }
+            // A `del` of an attribute of the name keeps the name's value.
+            Binding::Delete(target)
+                if let Expr::Attribute(_) = &**target
+                    && let Some(idx) = base_read_of_assign_target(target) =>
             {
                 current_idx = idx;
             }

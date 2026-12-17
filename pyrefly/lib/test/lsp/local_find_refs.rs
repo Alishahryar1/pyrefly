@@ -1602,3 +1602,36 @@ References:
         report.trim(),
     );
 }
+
+#[test]
+fn references_after_del_of_attribute() {
+    let code = r#"
+class Foo:
+    def bar(self) -> None:
+#           ^
+        self.a = 1
+        del self.a
+        self.b = 2
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        get_test_report(state, handle, position, true)
+    });
+    assert_eq!(
+        r#"
+# main.py
+3 |     def bar(self) -> None:
+                ^
+References:
+3 |     def bar(self) -> None:
+                ^^^^
+5 |         self.a = 1
+            ^^^^
+6 |         del self.a
+                ^^^^
+7 |         self.b = 2
+            ^^^^
+"#
+        .trim(),
+        report.trim(),
+    );
+}
