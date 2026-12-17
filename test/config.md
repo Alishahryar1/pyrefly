@@ -27,7 +27,7 @@ Default configuration
   Resolving imports from:
     Fallback search path (guessed from importing file with heuristics): * (glob)
     Site packages path from user: * (glob)
-    Site packages path queried from interpreter: * (glob)
+    Site packages path from the Python environment: * (glob)
 Default configuration
   Using interpreter: * (glob)
   Covered files:
@@ -35,7 +35,7 @@ Default configuration
   Resolving imports from:
     Fallback search path (guessed from importing file with heuristics): * (glob)
     Site packages path from user: * (glob)
-    Site packages path queried from interpreter: * (glob)
+    Site packages path from the Python environment: * (glob)
 [0]
 ```
 

@@ -657,7 +657,10 @@ impl Display for ImportLookupPathPart<'_> {
                 write!(f, "Site packages path from user: {paths:?}")
             }
             Self::InterpreterSitePackagePath(paths) => {
-                write!(f, "Site packages path queried from interpreter: {paths:?}")
+                write!(
+                    f,
+                    "Site packages path from the Python environment: {paths:?}"
+                )
             }
             Self::BuildSystem(target) => {
                 write!(f, "Build system source database")?;
