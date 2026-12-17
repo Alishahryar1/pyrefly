@@ -1,4 +1,4 @@
-# Tests for `pyrefly check --only-introduced-in`
+# Tests for `pyrefly filter-errors --against-current-check`
 
 ## Setup
 
@@ -24,7 +24,7 @@ The moved `bad-assignment` matches the base error, so only the copy on line 3 is
 
 ```scrut {output_stream: stdout}
 $ cd $TMPDIR/only_introduced && \
-> $PYREFLY check --only-introduced-in=head.json --summary=none
+> $PYREFLY filter-errors head.json --against-current-check
 ERROR a.py:3:10-11: * [bad-assignment] (glob)
 ERROR a.py:4:24-33: * [unknown-name] (glob)
 ERROR b.py:1:10-12: * [bad-assignment] (glob)
@@ -38,7 +38,7 @@ Under `column`, one base error covers every head error with its key.
 ```scrut {output_stream: stdout}
 $ cd $TMPDIR/only_introduced && \
 > printf 'baseline-matching-mode = "column"\n' > pyrefly.toml && \
-> $PYREFLY check --only-introduced-in=head.json --summary=none
+> $PYREFLY filter-errors head.json --against-current-check
 ERROR a.py:4:24-33: * [unknown-name] (glob)
 ERROR b.py:1:10-12: * [bad-assignment] (glob)
 [1]
@@ -49,7 +49,7 @@ ERROR b.py:1:10-12: * [bad-assignment] (glob)
 ```scrut {output_stream: stdout}
 $ cd $TMPDIR/only_introduced && \
 > printf 'baseline-matching-mode = "column-ordered"\n' > pyrefly.toml && \
-> $PYREFLY check --only-introduced-in=head.json --output-format=json --summary=none | $JQ -c '[.errors[] | [.path, .line, .name]]'
+> $PYREFLY filter-errors head.json --against-current-check --output-format=json | $JQ -c '[.errors[] | [.path, .line, .name]]'
 [["a.py",3,"bad-assignment"],["a.py",4,"unknown-name"],["b.py",1,"bad-assignment"]]
 [0]
 ```
@@ -59,7 +59,7 @@ $ cd $TMPDIR/only_introduced && \
 ```scrut {output_stream: stdout}
 $ cd $TMPDIR/only_introduced && \
 > $PYREFLY check --output-format=json --output=base.json --summary=none 2>/dev/null; \
-> $PYREFLY check --only-introduced-in=base.json --summary=none
+> $PYREFLY filter-errors base.json --against-current-check
 [0]
 ```
 
@@ -78,18 +78,7 @@ $ mkdir -p $TMPDIR/only_introduced_baselined && \
 > printf 'x: str = 1\ny: str = 1\n' > a.py && \
 > $PYREFLY check --output-format=json --output=head.json --summary=none 2>/dev/null; \
 > printf 'x: str = 1\n' > a.py && \
-> $PYREFLY check --only-introduced-in=head.json --summary=none
+> $PYREFLY filter-errors head.json --against-current-check
 ERROR a.py:2:10-11: * [bad-assignment] (glob)
-[1]
-```
-
-## Output formats that need source snippets are rejected
-
-```scrut {output_stream: stderr}
-$ cd $TMPDIR/only_introduced && \
-> $PYREFLY check --only-introduced-in=head.json --output-format=sarif --summary=none
-*INFO Checking project configured at* (glob)
- WARN *Pyrefly selected `*` from PATH.* (glob)
-`--only-introduced-in` does not support `--output-format sarif`
 [1]
 ```

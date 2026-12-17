@@ -279,24 +279,34 @@ baseline-auto-update = true
 
 ### Reporting only the errors a change adds
 
-`pyrefly check --only-introduced-in <file>` compares the current check with the saved
-output of an earlier `pyrefly check --output-format json`. It prints only the errors
-in the file that the current check does not report, matched in the configured
-`baseline-matching-mode`, and exits with a non-zero status if there are any. Errors
-that a baseline suppressed in either check are left out.
-
-For example, CI can use **base-revision retry**: it reports only the errors that a
-change adds, compared with the base revision of the change. A clean head needs only
-the first check:
-
+```sh
+pyrefly filter-errors head.json --against-current-check
 ```
-# On the head revision.
+
+This prints only the diagnostics in `head.json` that a check of the current
+checkout does not report. Save the head check's JSON output first:
+
+```sh
 pyrefly check --output-format json --output head.json
-# On the base revision, if the head check failed.
-pyrefly check --only-introduced-in head.json
 ```
 
-Run both commands from the same directory.
+If the head check reports errors, run `filter-errors` on the base checkout.
+If the head check passes, skip the base check. `filter-errors` exits with a
+non-zero status if any errors remain.
+
+`--against-current-check` runs a check with the current checkout's configuration and
+uses its `baseline-matching-mode`. To pass custom check arguments, save the base
+report separately and run `pyrefly filter-errors head.json --against-errors base.json`.
+Two saved reports use `column` matching by default; use `--matching-mode` to override it.
+Errors marked as baselined in either report are omitted.
+
+Use `pyrefly filter-errors head.json --against-baseline baseline.json` to filter
+against a baseline file. This uses the mode recorded in the baseline, or `column`
+if the baseline does not record a mode. Neither file-based mode runs a check.
+In both file-based modes, unmatched warnings appear in the output but do not
+cause a non-zero exit status.
+Run the commands with the same working directory relative to the project root so
+that relative paths in the reports and baseline refer to the same files.
 
 </Since>
 

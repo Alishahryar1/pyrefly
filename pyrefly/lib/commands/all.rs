@@ -20,6 +20,7 @@ use crate::commands::config_finder::ConfigConfigurerWrapper;
 use crate::commands::coverage::CoverageCommand;
 use crate::commands::coverage::report::ReportArgs;
 use crate::commands::dump_config::DumpConfigArgs;
+use crate::commands::filter_errors::FilterErrorsArgs;
 use crate::commands::infer::InferArgs;
 use crate::commands::init::InitArgs;
 use crate::commands::lsp::LspArgs;
@@ -36,6 +37,9 @@ use crate::lsp::non_wasm::external_provider::NoExternalProvider;
 pub enum Command {
     /// Full type checking on a file or a project
     Check(FullCheckArgs),
+
+    /// Print the errors in a saved check report that a comparison source does not cover.
+    FilterErrors(FilterErrorsArgs),
 
     /// Check a Python code snippet
     Snippet(SnippetCheckArgs),
@@ -88,6 +92,10 @@ impl Command {
     ) -> anyhow::Result<(CommandExitStatus, Option<CheckResult>)> {
         match self {
             Command::Check(args) => {
+                args.run(version, config_configurer_wrapper, thread_count)
+                    .await
+            }
+            Command::FilterErrors(args) => {
                 args.run(version, config_configurer_wrapper, thread_count)
                     .await
             }

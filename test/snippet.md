@@ -189,8 +189,8 @@ Usage: pyrefly snippet [OPTIONS] <CODE>
 ## Main help shows snippet command
 
 ```scrut
-$ $PYREFLY --help | grep "snippet"
-  snippet      Check a Python code snippet
+$ $PYREFLY --help | grep -E '^ +snippet +' | tr -s ' '
+ snippet Check a Python code snippet
 [0]
 ```
 

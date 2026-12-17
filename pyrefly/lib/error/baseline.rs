@@ -341,6 +341,10 @@ pub(crate) fn prepare_baseline_rows(
     errors: &mut Vec<impl ReportedError>,
     matching_mode: BaselineMatchingMode,
 ) {
+    prepare_rows(errors, matching_mode);
+}
+
+fn prepare_rows<O: BaselineObservation>(errors: &mut Vec<O>, matching_mode: BaselineMatchingMode) {
     sort_by_source_position(errors);
     if matching_mode.is_ordered() {
         errors.dedup_by(|a, b| is_copy(a, b));
@@ -449,6 +453,14 @@ impl BaselineIndex {
                 BaselineKey::from_baseline_error(row, relative_to, matching_mode, index)
             })
             .collect::<Result<Vec<_>>>()?;
+        Ok(Self::from_keys(keys, matching_mode, baseline.min_severity))
+    }
+
+    fn from_keys(
+        keys: Vec<BaselineKey>,
+        matching_mode: BaselineMatchingMode,
+        min_severity: Option<Severity>,
+    ) -> Self {
         let lookup = if matching_mode.is_ordered() {
             let mut rows_by_path: HashMap<String, Vec<usize>> = HashMap::new();
             for (position, key) in keys.iter().enumerate() {
@@ -459,16 +471,16 @@ impl BaselineIndex {
             }
             Lookup::Sequences {
                 rows_by_path,
-                min_severity: baseline.min_severity,
+                min_severity,
             }
         } else {
             Lookup::Membership(keys.iter().cloned().collect())
         };
-        Ok(Self {
+        Self {
             keys,
             lookup,
             matching_mode,
-        })
+        }
     }
 
     /// Move every diagnostic the baseline covers from `shown_errors` to
@@ -579,6 +591,30 @@ impl BaselineProcessor {
     ) -> Result<Self> {
         Ok(Self {
             index: BaselineIndex::new(&baseline_errors, relative_to, matching_mode)?,
+        })
+    }
+
+    /// Use an existing check report as the comparison source.
+    pub(crate) fn from_legacy_errors(
+        errors: Vec<LegacyError>,
+        relative_to: &Path,
+        matching_mode: BaselineMatchingMode,
+    ) -> Result<Self> {
+        let mut rows = errors
+            .into_iter()
+            .enumerate()
+            .filter(|(_, error)| !error.is_baselined())
+            .map(|(index, error)| ParsedLegacyError::new(error, relative_to, index))
+            .collect::<Result<Vec<_>>>()?;
+        prepare_rows(&mut rows, matching_mode);
+        Ok(Self {
+            index: BaselineIndex::from_keys(
+                rows.iter()
+                    .map(|row| row.baseline_key(matching_mode))
+                    .collect(),
+                matching_mode,
+                None,
+            ),
         })
     }
 

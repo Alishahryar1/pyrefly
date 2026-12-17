@@ -685,7 +685,17 @@ impl ImportLookupPathPart<'_> {
 }
 
 /// Fields used to match diagnostics against baseline entries.
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    Deserialize,
+    Serialize,
+    PartialEq,
+    Eq,
+    ValueEnum
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum BaselineMatchingMode {
     /// Match by path, error kind, and starting column.

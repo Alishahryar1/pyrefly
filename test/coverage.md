@@ -17,8 +17,8 @@ $ mkdir $TMPDIR/covwarn && echo "def f(): pass" > $TMPDIR/covwarn/f.py && \
 ## Main help shows `coverage` subcommand and not the hidden `report` alias
 
 ```scrut
-$ $PYREFLY --help | grep -E "^ +(coverage|  report)"
-  coverage     Type coverage commands
+$ $PYREFLY --help | grep -E '^ +(coverage|report) +' | tr -s ' '
+ coverage Type coverage commands
 [0]
 ```
 
