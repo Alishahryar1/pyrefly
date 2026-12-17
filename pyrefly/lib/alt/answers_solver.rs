@@ -17,6 +17,7 @@ use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::hash::Hash;
+use std::mem;
 use std::ops::Bound;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -485,6 +486,43 @@ impl SccAnswers {
     }
 }
 
+/// The positions of one `CalcId` on `CalcStack::stack`.
+///
+/// Most calculations are on the stack only once, so the newest position is
+/// stored inline and only a repeated push allocates.
+struct StackPositions {
+    newest: usize,
+    /// The older positions, oldest first.
+    older: Vec<usize>,
+}
+
+impl StackPositions {
+    fn new(position: usize) -> Self {
+        Self {
+            newest: position,
+            older: Vec::new(),
+        }
+    }
+
+    /// The position immediately below the newest one, if there is more than one.
+    fn previous(&self) -> Option<usize> {
+        self.older.last().copied()
+    }
+
+    /// Add a newer position, returning the position that was newest before it.
+    fn push(&mut self, position: usize) -> usize {
+        let previous = mem::replace(&mut self.newest, position);
+        self.older.push(previous);
+        previous
+    }
+
+    /// Remove the newest position, returning `None` if it was the only one.
+    fn without_newest(mut self) -> Option<Self> {
+        self.newest = self.older.pop()?;
+        Some(self)
+    }
+}
+
 /// Represent a stack of in-progress calculations in an `AnswersSolver`.
 ///
 /// This is useful for debugging, particularly for debugging scc handling.
@@ -496,9 +534,8 @@ pub(crate) struct CalcStack {
     stack: RefCell<Vec<CalcId>>,
     scc_stack: RefCell<Vec<Scc>>,
     /// Reverse lookup of `stack`, to enable O(1) access for a given CalcId.
-    /// Holds exactly the CalcIds on `stack`, each with all its positions,
-    /// oldest first.
-    position_of: RefCell<FxHashMap<CalcId, Vec1<usize>>>,
+    /// Holds exactly the CalcIds on `stack`, each with all its positions.
+    position_of: RefCell<FxHashMap<CalcId, StackPositions>>,
     /// The SCC (if any) that completed during `on_calculation_finished` but
     /// hasn't been committed yet. Taken by `get_idx` after each frame completes.
     /// At most one SCC can complete per completion point.
@@ -692,15 +729,10 @@ impl CalcStack {
     fn record_position(&self, current: CalcId, position: usize) -> Option<usize> {
         match self.position_of.borrow_mut().entry(current) {
             HashMapEntry::Vacant(entry) => {
-                entry.insert(Vec1::new(position));
+                entry.insert(StackPositions::new(position));
                 None
             }
-            HashMapEntry::Occupied(mut entry) => {
-                let positions = entry.get_mut();
-                let previous = *positions.last();
-                positions.push(position);
-                Some(previous)
-            }
+            HashMapEntry::Occupied(mut entry) => Some(entry.get_mut().push(position)),
         }
     }
 
@@ -713,10 +745,10 @@ impl CalcStack {
             // Most CalcIds are on the stack once, so removing the entry and
             // reinserting it for a repeated CalcId takes a single lookup in the
             // common case.
-            let (key, mut positions) = position_of
+            let (key, positions) = position_of
                 .remove_entry(calc_id)
                 .expect("every CalcId on the stack has positions");
-            if positions.pop().is_ok() {
+            if let Some(positions) = positions.without_newest() {
                 position_of.insert(key, positions);
             }
         }
@@ -790,11 +822,10 @@ impl CalcStack {
             let stack = self.stack.borrow();
             let current = stack.last()?;
             let position_of = self.position_of.borrow();
-            let positions = position_of
+            position_of
                 .get(current)
-                .expect("every CalcId on the stack has positions");
-            // The most recent *previous* occurrence, i.e. the second-to-last.
-            *positions.iter().rev().nth(1)?
+                .expect("every CalcId on the stack has positions")
+                .previous()?
         };
         Some(self.cycle_above(cycle_start))
     }
@@ -5243,6 +5274,23 @@ mod scc_tests {
     fn test_current_cycle_empty_stack() {
         let calc_stack = CalcStack::new();
         assert!(calc_stack.current_cycle().is_none());
+    }
+
+    #[test]
+    fn test_stack_positions() {
+        let mut positions = StackPositions::new(0);
+        assert_eq!(positions.previous(), None);
+        assert_eq!(positions.older.capacity(), 0, "a single position is inline");
+
+        assert_eq!(positions.push(2), 0);
+        assert_eq!(positions.push(4), 2);
+        assert_eq!((positions.newest, positions.previous()), (4, Some(2)));
+
+        let positions = positions.without_newest().expect("two positions remain");
+        assert_eq!((positions.newest, positions.previous()), (2, Some(0)));
+        let positions = positions.without_newest().expect("one position remains");
+        assert_eq!((positions.newest, positions.previous()), (0, None));
+        assert!(positions.without_newest().is_none());
     }
 
     #[test]
