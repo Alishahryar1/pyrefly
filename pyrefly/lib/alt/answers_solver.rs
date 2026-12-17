@@ -1273,20 +1273,6 @@ impl CalcStack {
         answer
     }
 
-    /// Set `has_changed = true` on the top SCC's iteration state.
-    ///
-    /// Called when a node's answer differs from its previous-iteration answer,
-    /// indicating the fixpoint has not yet converged.
-    ///
-    /// The iterating SCC must remain on the stack throughout the calculation.
-    fn mark_iteration_changed(&self) {
-        let mut scc_stack = self.scc_stack.borrow_mut();
-        let top_scc = scc_stack
-            .last_mut()
-            .expect("mark_iteration_changed: no iterating SCC on the stack");
-        top_scc.iterative.has_changed = true;
-    }
-
     /// Whether the inferred return type being calculated should be widened to
     /// `Any`, given whether it exceeds the union width limit in this iteration.
     ///
@@ -1548,13 +1534,10 @@ struct SccIterationState {
     /// membership expanded and the iteration must restart cold after active
     /// calls unwind.
     answers: SccAnswers,
-    /// Whether any answer changed compared to the previous generation during
-    /// this iteration. When `false` after iteration >= 2, the SCC has converged.
-    pub(crate) has_changed: bool,
     /// Members whose cycle was broken by returning a previous-iteration answer
     /// (i.e., hit `InProgressWithPreviousAnswer`). These are the actual recursion
     /// break points; other non-converging members are downstream consequences.
-    /// Used to limit non-convergence error reporting to only the break points.
+    /// Only these answers need comparing for convergence and reporting on failure.
     pub(crate) recursion_breaks: BTreeSet<CalcId>,
     /// Members whose inferred return type exceeded the union width limit and
     /// was widened to `Any` during a warm iteration. They stay widened until
@@ -1735,7 +1718,6 @@ impl Scc {
             iterative: SccIterationState {
                 iteration: 0,
                 answers: SccAnswers::new(),
-                has_changed: false,
                 recursion_breaks: BTreeSet::new(),
                 widened_returns: BTreeSet::new(),
             },
@@ -1861,7 +1843,6 @@ impl Scc {
         self.iterative = SccIterationState {
             iteration,
             answers,
-            has_changed: false,
             recursion_breaks: BTreeSet::new(),
             widened_returns: BTreeSet::new(),
         };
@@ -1973,7 +1954,6 @@ impl Scc {
         self.iterative = SccIterationState {
             iteration: 1,
             answers: SccAnswers::new(),
-            has_changed: false,
             recursion_breaks: BTreeSet::new(),
             widened_returns: BTreeSet::new(),
         };
@@ -1993,7 +1973,7 @@ impl Scc {
     ///
     /// Advances answer storage so the current generation becomes the previous
     /// generation, resets all member states to Fresh, increments the iteration
-    /// counter, resets `has_changed`, and clears `recursion_breaks`.
+    /// counter, and clears `recursion_breaks`.
     fn advance_to_next_warm_iteration(&mut self) {
         let current_iteration = self.iterative.iteration;
         self.iterative.answers.advance();
@@ -2002,7 +1982,6 @@ impl Scc {
         }
         self.fresh_from = None;
         self.iterative.iteration = current_iteration + 1;
-        self.iterative.has_changed = false;
         self.iterative.recursion_breaks.clear();
         debug_assert!(
             self.node_state
@@ -2014,6 +1993,20 @@ impl Scc {
             self.iteration() >= 2,
             "advance_to_next_warm_iteration: iteration should be >= 2 after warm advance"
         );
+    }
+
+    /// In a warm iteration, only a recursion break reads an answer from the previous
+    /// iteration. If all those reads would give the same answers now, every member has
+    /// already been solved with its current inputs. Changes elsewhere need no further pass.
+    fn has_converged(&self, equal: impl Fn(&AnyIdx, &AnyAnswer, &AnyAnswer) -> bool) -> bool {
+        let answers = &self.iterative.answers;
+        self.iteration() >= 2
+            && self.iterative.recursion_breaks.iter().all(|id| {
+                match (answers.get_previous(id), answers.get_current(id)) {
+                    (Some(old), Some(new)) => equal(&id.1, old, new),
+                    _ => false,
+                }
+            })
     }
 
     /// The member loop phis that have entries without seeds (see `Scc::loop_phi_seeds`).
@@ -3294,8 +3287,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// - Deep-forces the answer before storage to avoid Var-ID inequality
     ///   in convergence comparisons.
     /// - Finalizes any placeholder created for this node during cycle breaking.
-    /// - Compares the answer to `previous_answers` via `answers_equal` and
-    ///   calls `mark_iteration_changed` if they differ.
     /// - Stores the answer in `IterationSccNodeState::Done` (SCC-local), NOT in
     ///   the shared result slot. The answer is only published there when
     ///   the iteration driver commits the final converged answers.
@@ -3338,10 +3329,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let answer = AnswerBox::new(forced);
 
                 let answer_erased = AnyAnswer::new::<Key>(answer);
-
-                // Cold start has no previous answer; always mark changed so
-                // iteration 1 never appears converged.
-                self.stack().mark_iteration_changed();
 
                 // Store as Done in iteration state. Errors are None because
                 // this is cold-start iteration 1 (errors are swallowed).
@@ -3424,19 +3411,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         K::seal(&mut forced);
 
         let answer_erased = AnyAnswer::new::<K>(AnswerBox::new(forced));
-
-        // Compare to the previous iteration's answer (if any) to detect
-        // convergence. If the answer has changed, the fixpoint has not yet
-        // converged and the iteration driver must run another iteration.
-        if let Some(previous) = self.stack().get_previous_answer(self.answer_scope, current) {
-            if !self.answers_equal(&current.1, previous, &answer_erased) {
-                self.stack().mark_iteration_changed();
-            }
-        } else {
-            // No previous answer (cold start): always mark changed so that
-            // iteration 1 never appears converged.
-            self.stack().mark_iteration_changed();
-        }
 
         // Store in IterationSccNodeState::Done. Do NOT publish to the result slot;
         // that happens only when the iteration driver commits final answers.
@@ -3774,10 +3748,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // A state that needs demotion retains answers only for recursive
             // unwind. Once back at the driver, discard them and restart with
             // the expanded membership.
-            let needs_demotion = scc.iterative.answers.needs_demotion();
-            let has_changed = scc.iterative.has_changed;
-
-            if needs_demotion {
+            if scc.iterative.answers.needs_demotion() {
                 demotions += 1;
                 check_demotion_limit(demotions, &scc.detected_at);
                 scc.reset_for_cold_start();
@@ -3791,9 +3762,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 continue;
             }
 
-            // Convergence check: if this is iteration >= 2 and no answers
-            // changed, the fixpoint has converged.
-            if scc.iteration() >= 2 && !has_changed {
+            if scc.has_converged(|idx, old, new| self.answers_equal(idx, old, new)) {
                 break;
             }
 
@@ -4676,8 +4645,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Compare two type-erased answers for equality, dispatching through
     /// the concrete answer type based on the `AnyIdx` variant.
     ///
-    /// Used for convergence detection in the iterative fixpoint solver:
-    /// if answers haven't changed between iterations, the SCC has converged.
     /// Assumes both answers have already been deep-forced (no unresolved Vars).
     fn answers_equal(&self, idx: &AnyIdx, old: &AnyAnswer, new: &AnyAnswer) -> bool {
         dispatch_anyidx!(idx, self, answers_equal_typed, old, new)
@@ -4845,7 +4812,6 @@ mod scc_tests {
             iterative: SccIterationState {
                 iteration: 0,
                 answers,
-                has_changed: false,
                 recursion_breaks: BTreeSet::new(),
                 widened_returns: BTreeSet::new(),
             },
@@ -5046,6 +5012,37 @@ mod scc_tests {
 
         assert!(calc_stack.take_top_scc_for_driver(SccDriver(0)).is_some());
         assert!(calc_stack.sccs_is_empty());
+    }
+
+    #[test]
+    fn test_convergence_depends_only_on_previous_answers_read() {
+        let a = CalcId::for_test("m", 0);
+        let b = CalcId::for_test("m", 1);
+        let mut scc = make_test_scc(fresh_nodes(&[a.dupe(), b.dupe()]), a.dupe(), 0);
+        let answer = |n| AnyAnswer::new::<Key>(AnswerBox::new(test_answer(n)));
+        let equal = |_: &AnyIdx, old: &AnyAnswer, new: &AnyAnswer| {
+            old.downcast_ref::<TypeInfo>().unwrap() == new.downcast_ref::<TypeInfo>().unwrap()
+        };
+        scc.reset_for_cold_start();
+        scc.iterative.answers.insert_current(&a, answer(1));
+        scc.iterative.answers.insert_current(&b, answer(2));
+        assert!(!scc.has_converged(equal));
+
+        // A read of the old `a` saw the right value. The change to `b` is irrelevant
+        // unless some calculation also read the old `b`.
+        scc.advance_to_next_warm_iteration();
+        scc.iterative.recursion_breaks.insert(a.dupe());
+        scc.iterative.answers.insert_current(&a, answer(1));
+        scc.iterative.answers.insert_current(&b, answer(3));
+        assert!(scc.has_converged(equal));
+        scc.iterative.recursion_breaks.insert(b.dupe());
+        assert!(!scc.has_converged(equal));
+
+        scc.advance_to_next_warm_iteration();
+        scc.iterative.recursion_breaks.insert(b.dupe());
+        assert!(!scc.has_converged(equal));
+        scc.iterative.answers.insert_current(&b, answer(3));
+        assert!(scc.has_converged(equal));
     }
 
     #[test]
@@ -5690,7 +5687,6 @@ mod scc_tests {
                 iterative: SccIterationState {
                     iteration: 2,
                     answers: SccAnswers::new(),
-                    has_changed: false,
                     recursion_breaks: BTreeSet::new(),
                     widened_returns: BTreeSet::new(),
                 },
@@ -5712,7 +5708,6 @@ mod scc_tests {
                 iterative: SccIterationState {
                     iteration: 1,
                     answers: SccAnswers::new(),
-                    has_changed: false,
                     recursion_breaks: BTreeSet::new(),
                     widened_returns: BTreeSet::new(),
                 },

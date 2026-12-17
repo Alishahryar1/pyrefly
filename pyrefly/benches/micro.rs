@@ -1292,6 +1292,36 @@ fn constructor_dispatch(c: &mut Criterion) {
     );
 }
 
+/// At the loop head, `x.a` settles before the stores that carry it through the body.
+/// They all use the current value on the last pass, including any ill-typed stores.
+fn loop_convergence(c: &mut Criterion) {
+    for errors in [false, true] {
+        let functions = joined(100, "\n", |i| {
+            let stores = joined(60, "\n", |j| {
+                let value = if errors && matches!(j, 0 | 30 | 59) {
+                    "'s'"
+                } else {
+                    "1"
+                };
+                format!("        x.b = {value}")
+            });
+            format!(
+                "def f{i}(x: Foo, flag: bool) -> int:\n    x.a = 7\n    while flag:\n{stores}\n        x.a = 2\n    return x.a\n"
+            )
+        });
+        measure(
+            c,
+            if errors {
+                "loop_convergence_erroring"
+            } else {
+                "loop_convergence"
+            },
+            format!("class Foo:\n    a: int = 0\n    b: int = 0\n{functions}"),
+            if errors { 300 } else { 0 },
+        );
+    }
+}
+
 fn return_inference(c: &mut Criterion) {
     measure(
         c,
@@ -1968,6 +1998,7 @@ criterion_group!(
     method_name_collision,
     constructor_dispatch,
     pandas_method_dispatch,
+    loop_convergence,
     return_inference,
     numeric_library,
     comment_heavy_module,
