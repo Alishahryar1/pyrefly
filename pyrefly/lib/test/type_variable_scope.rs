@@ -303,7 +303,7 @@ def f() -> Any: ...
 def g():
     x: T = f()  # E: Type variable `T` is not in scope
 def h() -> Callable[[T], T]:
-    # T appears in the return type, so LegacyTParamCollector treats it as
+    # T appears in the return type, so it is treated as
     # a type parameter of h. This matches pyright's behavior.
     x: T = f()
     return lambda x: x

@@ -418,7 +418,7 @@ struct EnclosingLegacyTParam {
 impl EnclosingLegacyTParam {
     /// Whether a reference in a body sees the type parameter. A class body hides the type
     /// parameters of enclosing classes, but not those of enclosing functions. A function
-    /// signature behind a class body is stricter (see `solve_legacy_tparam`).
+    /// signature behind a class body is stricter (see `solve_legacy_type_params`).
     fn visible_in_body(&self) -> bool {
         !(self.of_class && self.behind_class)
     }
@@ -2155,7 +2155,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .legacy_type_params(Some(legacy_params))
             .map(|param| (param.name().clone(), param))
             .collect::<SmallMap<_, _>>();
-        // `legacy_params` contains the tparams (built via solve_legacy_tparam) actually used in
+        // `legacy_params` contains the tparams (built via solve_legacy_type_params) actually used in
         // the alias. If we find a tparam in `tparams` but not in `legacy_tparams`, that means it's
         // declared and not used, which is pointless but legal.
         let tparams = collector
@@ -7195,7 +7195,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             } = self.get_idx(k)
         {
             // Validate the annotation but always preserve the special TypeVarTuple type,
-            // so that solve_legacy_tparam can recognize it downstream.
+            // so that solve_legacy_type_params can recognize it downstream.
             self.check_type(&ty, want, x.range(), errors, &|| {
                 TypeCheckContext::of_kind(TypeCheckKind::from_annotation_target(target))
             });
@@ -8674,7 +8674,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     } = self.get_idx(*k)
                 {
                     // Validate the annotation but always preserve the special TypeVar type,
-                    // so that solve_legacy_tparam can recognize it downstream.
+                    // so that solve_legacy_type_params can recognize it downstream.
                     self.check_type(&ty, want, call.range(), errors, &|| {
                         TypeCheckContext::of_kind(TypeCheckKind::from_annotation_target(target))
                     });
@@ -8696,7 +8696,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     } = self.get_idx(*k)
                 {
                     // Validate the annotation but always preserve the special ParamSpec type,
-                    // so that solve_legacy_tparam can recognize it downstream.
+                    // so that solve_legacy_type_params can recognize it downstream.
                     self.check_type(&ty, want, call.range(), errors, &|| {
                         TypeCheckContext::of_kind(TypeCheckKind::from_annotation_target(target))
                     });

@@ -3940,8 +3940,7 @@ impl<'a> BindingsBuilder<'a> {
                     QuantifiedKind::TypeVarTuple
                 }
             };
-            self.scopes
-                .add_scoped_type_parameter_to_current_static(&name);
+            self.scopes.add_name_to_current_static(&name);
             // The bound and the default each get their own key, so that building this
             // parameter does not evaluate either of them. A parameter with neither allocates
             // no key at all, which is the common case.

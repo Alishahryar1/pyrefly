@@ -315,8 +315,6 @@ enum StaticStyle {
     MutableCapture(MutableCapture),
     /// I have a single definition, possibly annotated.
     SingleDef(Option<Idx<KeyAnnotation>>),
-    /// I am a PEP 695 type parameter.
-    ScopedTypeParam,
     /// I am an ImplicitGlobal definition.
     ImplicitGlobal,
     /// I am defined only by delete statements, with no other definitions.
@@ -385,7 +383,6 @@ impl StaticStyle {
             | Self::ImplicitGlobal
             | Self::MergeableImport
             | Self::ImplicitImport(_)
-            | Self::ScopedTypeParam
             | Self::NestedGlobal { .. } => None,
         }
     }
@@ -460,9 +457,7 @@ impl StaticInfo {
                 Key::Import(Box::new((name.clone(), self.range)))
             }
             StaticStyle::ImplicitGlobal => Key::ImplicitGlobal(Box::new(name.clone())),
-            StaticStyle::SingleDef(..) | StaticStyle::ScopedTypeParam => {
-                Key::Definition(short_identifier())
-            }
+            StaticStyle::SingleDef(..) => Key::Definition(short_identifier()),
         }
     }
 
@@ -5481,14 +5476,6 @@ impl Scopes {
         ann: Option<Idx<KeyAnnotation>>,
     ) {
         self.add_to_current_static(name, StaticStyle::SingleDef(ann))
-    }
-
-    /// Add a PEP 695 type parameter to the current annotation scope.
-    ///
-    /// Callers must always define the name via a `Key::Definition` immediately
-    /// afterward or downstream lookups may panic.
-    pub(crate) fn add_scoped_type_parameter_to_current_static(&mut self, name: &Identifier) {
-        self.add_to_current_static(name, StaticStyle::ScopedTypeParam)
     }
 
     /// Add a name to the current static scope.
