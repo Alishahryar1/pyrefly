@@ -266,6 +266,7 @@ use pyrefly_util::telemetry::EmptyResponseReason;
 use pyrefly_util::telemetry::QueueName;
 use pyrefly_util::telemetry::SubTaskTelemetry;
 use pyrefly_util::telemetry::Telemetry;
+use pyrefly_util::telemetry::TelemetryCancelReason;
 use pyrefly_util::telemetry::TelemetryDidChangeWatchedFilesStats;
 use pyrefly_util::telemetry::TelemetryEvent;
 use pyrefly_util::telemetry::TelemetryEventKind;
@@ -2355,7 +2356,7 @@ impl Server {
                 } = text_document;
                 self.set_file_stats(uri.clone(), telemetry_event);
                 if self.uris_pending_close.lock().contains_key(uri.path()) {
-                    telemetry_event.canceled = true;
+                    telemetry_event.cancel_reason = Some(TelemetryCancelReason::PendingClose);
                 } else {
                     let contents = Arc::new(LspFile::from_source(text, language_id.into()));
                     self.did_open(
@@ -2395,7 +2396,7 @@ impl Server {
                 let url = params.notebook_document.uri.clone();
                 self.set_file_stats(url.clone(), telemetry_event);
                 if self.uris_pending_close.lock().contains_key(url.path()) {
-                    telemetry_event.canceled = true;
+                    telemetry_event.cancel_reason = Some(TelemetryCancelReason::PendingClose);
                 } else {
                     let version = params.notebook_document.version;
                     let notebook_document = params.notebook_document.clone();
@@ -2551,7 +2552,11 @@ impl Server {
                 if in_cancelled_requests
                     || (subsequent_mutation && !ONLY_ONCE.contains(&x.method.as_str()))
                 {
-                    telemetry_event.canceled = true;
+                    telemetry_event.cancel_reason = Some(if in_cancelled_requests {
+                        TelemetryCancelReason::Client
+                    } else {
+                        TelemetryCancelReason::QueuedMutation
+                    });
                     let message = format!(
                         "Request {} ({}) is canceled due to {}",
                         x.method,
@@ -6004,7 +6009,7 @@ impl Server {
                         )));
                     }
                     Err(RequestError::Cancelled) => {
-                        telemetry_event.canceled = true;
+                        telemetry_event.cancel_reason = Some(TelemetryCancelReason::Interrupted);
                         let message = format!("Request {request_id} is canceled");
                         info!("{message}");
                         server.connection.send(Message::Response(Response::new_err(
@@ -6580,7 +6585,7 @@ impl Server {
                 let response = match result {
                     Ok(targets) => new_response(request_id, Ok(targets)),
                     Err(Cancelled) => {
-                        telemetry_event.canceled = true;
+                        telemetry_event.cancel_reason = Some(TelemetryCancelReason::Interrupted);
                         Response::new_err(
                             request_id,
                             ErrorCode::RequestCanceled as i32,

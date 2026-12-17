@@ -16,6 +16,8 @@ use pyrefly_lsp_test::Message;
 use pyrefly_lsp_test::Request;
 use pyrefly_lsp_test::object_model::InitializeSettings;
 use pyrefly_lsp_test::object_model::LspInteraction;
+use pyrefly_lsp_test::object_model::LspInteractionArgs;
+use pyrefly_lsp_test::object_model::TestTelemetry;
 use pyrefly_util::fs_anyhow::write;
 use serde_json::json;
 use tempfile::TempDir;
@@ -140,4 +142,51 @@ fn test_malformed_request_params_get_a_response() {
         .unwrap();
     assert!(!malformed_answered);
     interaction.shutdown().unwrap();
+}
+
+/// Telemetry records why a request was not answered, so drops by queued mutations can
+/// be told apart from client cancellations.
+#[test]
+fn test_cancel_reason_telemetry() {
+    let test_files_root = get_test_files_root();
+    let root = test_files_root.path().join("basic");
+    let scope_uri = Uri::from_file_path(&root).unwrap();
+    let telemetry = TestTelemetry::new();
+    let telemetry_events = telemetry.subscribe();
+    let mut interaction = LspInteraction::new_with_args(LspInteractionArgs {
+        telemetry: Box::new(telemetry),
+        ..Default::default()
+    });
+    interaction.set_root(root);
+    let configuration = start_without_initial_configuration_response(&interaction, &scope_uri);
+
+    interaction.client.did_open("foo.py");
+    let dropped = interaction.client.folding_range("foo.py");
+    interaction.client.did_open("bar.py");
+    let cancelled = interaction.client.hover("foo.py", 8, 2);
+    interaction.client.cancel_request(cancelled.id());
+    configuration.send_configuration_response(json!([{}]));
+
+    let dropped_id = dropped.id().to_string();
+    let cancelled_id = cancelled.id().to_string();
+    dropped
+        .expect_response_error_code(ErrorCode::RequestCanceled as i32)
+        .unwrap();
+    cancelled
+        .expect_response_error_code(ErrorCode::RequestCanceled as i32)
+        .unwrap();
+    interaction.shutdown().unwrap();
+
+    let reasons: Vec<_> = telemetry_events
+        .try_iter()
+        .filter_map(|recorded| {
+            let request_id = recorded.event.request_id.clone()?;
+            let reason = recorded.event.cancel_reason?;
+            Some((request_id, reason.as_str()))
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![(dropped_id, "queued_mutation"), (cancelled_id, "client")]
+    );
 }

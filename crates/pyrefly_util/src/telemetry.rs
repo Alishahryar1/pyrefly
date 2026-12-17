@@ -106,7 +106,8 @@ pub struct TelemetryEvent {
     pub external_references_stats: Option<TelemetryExternalReferencesStats>,
     pub external_workspace_symbols_stats: Option<TelemetryExternalWorkspaceSymbolsStats>,
     pub activity_key: Option<ActivityKey>,
-    pub canceled: bool,
+    /// Why the event was not carried out, if it was not.
+    pub cancel_reason: Option<TelemetryCancelReason>,
     pub empty_response_reason: Option<EmptyResponseReason>,
     /// The LSP request ID, used to correlate CancelRequest notifications with
     /// the requests they cancel.
@@ -115,6 +116,30 @@ pub struct TelemetryEvent {
     /// the stable error kind in the top-level `error` column. Lets Scuba
     /// group by kind without losing the underlying message.
     pub error_detail: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub enum TelemetryCancelReason {
+    /// The client cancelled the request before it started.
+    Client,
+    /// A change to any document was queued behind the request.
+    QueuedMutation,
+    /// The document was closed later in the same burst, so opening it was skipped.
+    PendingClose,
+    /// A background task stopped early. The client cancelled it, a commit interrupted it,
+    /// or its document changed; these causes are not distinguished.
+    Interrupted,
+}
+
+impl TelemetryCancelReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::QueuedMutation => "queued_mutation",
+            Self::PendingClose => "pending_close",
+            Self::Interrupted => "interrupted",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -500,7 +525,7 @@ impl TelemetryEvent {
                 external_references_stats: None,
                 external_workspace_symbols_stats: None,
                 activity_key: None,
-                canceled: false,
+                cancel_reason: None,
                 empty_response_reason: None,
                 request_id: None,
                 error_detail: None,
@@ -535,7 +560,7 @@ impl TelemetryEvent {
             external_references_stats: None,
             external_workspace_symbols_stats: None,
             activity_key: None,
-            canceled: false,
+            cancel_reason: None,
             empty_response_reason: None,
             request_id: None,
             error_detail: None,
