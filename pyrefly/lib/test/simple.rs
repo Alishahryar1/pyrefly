@@ -1263,6 +1263,78 @@ def f(x: Iterable[int]):
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5570
+testcase!(
+    bug = "The loop should use the overridden `__iter__` and give `int`",
+    test_iterable_subclass_overrides_iter,
+    r#"
+from typing import Iterable, Iterator, assert_type
+class B(Iterable[object]):
+    def __iter__(self) -> Iterator[int]: ...
+def f(b: B):
+    for y in b:
+        assert_type(y, object)
+"#,
+);
+
+// Iterating an `EnumMeta` value iterates the enum class. Typeshed annotates `self` on
+// `EnumMeta.__iter__` as `type[...]`, which an `EnumMeta` instance does not match.
+testcase!(
+    test_iterate_enum_meta_value,
+    r#"
+import enum
+def f(m: enum.EnumMeta):
+    for x in m:
+        pass
+"#,
+);
+
+// An `__iter__` that returns something that isn't an iterator, as some local stubs declare.
+// Iteration falls back to `__getitem__`.
+testcase!(
+    test_iter_returning_non_iterator_falls_back_to_getitem,
+    r#"
+from typing import Any, assert_type
+class Arr[T]:
+    def __getitem__(self, key: Any) -> T: ...
+    def __iter__(self) -> "Arr[T]": ...
+def f(a: Arr[float]):
+    for x in a:
+        assert_type(x, float)
+"#,
+);
+
+// An `__iter__` that returns a tuple, which is iterable but isn't an iterator, so the class
+// can't be iterated.
+testcase!(
+    test_iter_returning_tuple_is_not_iterable,
+    r#"
+class Pair[R, T]:
+    def __iter__(self) -> tuple[R, T]: ...
+def f(p: Pair[int, str]):
+    a, b = p  # E: Type `Pair[int, str]` is not iterable
+    for x in p:  # E: Type `Pair[int, str]` is not iterable
+        pass
+"#,
+);
+
+// Iteration calls `__iter__` on the iterable, but the iterable is not an argument the user wrote,
+// so a partially unknown iterable is not reported as one.
+testcase!(
+    test_iterate_partially_unknown_custom_iterable,
+    TestEnv::new().enable_partially_unknown_type_error(),
+    r#"
+from typing import Iterator
+def untyped(p):
+    return p
+class Box[T]:
+    def __init__(self, x: T) -> None: ...
+    def __iter__(self) -> Iterator[T]: ...
+for item in Box(untyped(1)):
+    pass
+"#,
+);
+
 testcase!(
     test_complex,
     r#"
