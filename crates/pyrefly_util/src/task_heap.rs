@@ -169,8 +169,8 @@ impl<K: Ord, V> TaskHeap<K, V> {
     /// Continues processing successive items until all items have been processed,
     /// and there are no active calls to any `f` from all `work` calls.
     ///
-    /// If `f` returns true, then all the work will be quickly cancelled. The function
-    /// will return true to indicate that cancellation has happened.
+    /// If the cancellation handle is cancelled, the remaining items are dropped and
+    /// the call returns `Err(Cancelled)`.
     ///
     /// This method can be called from multiple threads simultaneously, and the callback `f`
     /// can safely call `push_fifo` or `push_lifo` on this `TaskHeap`.
@@ -182,40 +182,32 @@ impl<K: Ord, V> TaskHeap<K, V> {
             fn drop(&mut self) {
                 let mut lock = self.0.inner.lock();
                 lock.active_workers -= 1;
-                // Only wake when a worker is parked; a bare `notify_all` still
-                // issues a `futex`.
-                if lock.active_workers == 0 && lock.heap.is_empty() && lock.paused_workers > 0 {
-                    self.0.condition.notify_all();
-                }
+                self.0.wake_paused_workers_if_finished(&lock);
             }
         }
 
         let mut lock = self.inner.lock();
         loop {
             match lock.heap.pop() {
+                // Checking under the lock means that no worker can pause between the
+                // decision to cancel and the heap becoming empty.
+                Some(_) if self.cancellation_handle.is_cancelled() => {
+                    lock.heap.clear();
+                    self.wake_paused_workers_if_finished(&lock);
+                    return Err(Cancelled);
+                }
                 Some(item) => {
                     lock.active_workers += 1;
                     drop(lock);
                     let unwind = Unwind(self);
-                    let should_cancel = self.cancellation_handle.is_cancelled();
-                    if !should_cancel {
-                        f(item.priority.0, item.value);
-                    }
+                    f(item.priority.0, item.value);
                     mem::forget(unwind);
                     lock = self.inner.lock();
                     lock.active_workers -= 1;
-                    if should_cancel {
-                        lock.heap.clear();
-                        return Err(Cancelled);
-                    }
                 }
                 None => {
                     if lock.active_workers == 0 {
-                        // Only wake when a worker is parked, to avoid a needless
-                        // `futex`.
-                        if lock.paused_workers > 0 {
-                            self.condition.notify_all();
-                        }
+                        self.wake_paused_workers_if_finished(&lock);
                         break;
                     }
                     lock.paused_workers += 1;
@@ -235,6 +227,18 @@ impl<K: Ord, V> TaskHeap<K, V> {
     }
 }
 
+impl<K, V> TaskHeap<K, V> {
+    /// Paused workers wait until an item arrives or no worker is active. Every
+    /// transition into the state with an empty heap and no active workers must call this,
+    /// or a paused worker never returns from `work`.
+    fn wake_paused_workers_if_finished(&self, inner: &TaskHeapInner<K, V>) {
+        // Only wake when a worker is paused; a bare `notify_all` still issues a `futex`.
+        if inner.active_workers == 0 && inner.heap.is_empty() && inner.paused_workers > 0 {
+            self.condition.notify_all();
+        }
+    }
+}
+
 impl<K: Ord, V> FromIterator<(K, V)> for TaskHeap<K, V> {
     fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
         let heap = TaskHeap::new();
@@ -251,6 +255,8 @@ mod tests {
     use std::num::NonZero;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+    use std::thread;
     use std::thread::sleep;
     use std::time::Duration;
 
@@ -307,6 +313,29 @@ mod tests {
         assert!(result.is_err());
 
         assert_eq!(results, Vec::<&str>::new());
+    }
+
+    /// A worker can pause waiting for the last active worker, which then sees the
+    /// cancellation and returns. That return must wake the paused worker, or its `work`
+    /// call never finishes. The interleaving depends on timing, so the test repeats it.
+    #[test]
+    fn test_cancellation_wakes_paused_worker() {
+        let (finished, finished_receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let threads = ThreadPool::new(ThreadCount::NumThreads(NonZero::new(2).unwrap()));
+            for _ in 0..10_000 {
+                let heap = TaskHeap::new();
+                heap.push_fifo(1, ());
+                heap.cancellation_handle.cancel();
+                threads.spawn_many(|| {
+                    let _ = heap.work(|_, _| {});
+                });
+            }
+            finished.send(()).unwrap();
+        });
+        finished_receiver
+            .recv_timeout(Duration::from_secs(60))
+            .expect("a worker paused behind a cancelled worker should be woken");
     }
 
     #[test]
