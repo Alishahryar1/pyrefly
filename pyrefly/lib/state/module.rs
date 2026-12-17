@@ -49,7 +49,6 @@ use crate::export::exports::Exports;
 use crate::export::exports::LookupExport;
 use crate::state::dirty::AtomicComputedDirty;
 use crate::state::dirty::Dirty;
-use crate::state::epoch::AtomicEpoch;
 use crate::state::epoch::Epoch;
 use crate::state::epoch::Epochs;
 use crate::state::errors::ModuleRanges;
@@ -86,8 +85,7 @@ impl ModuleState {
     /// Create a mutable version for use during a transaction.
     pub(crate) fn clone_for_mutation(&self) -> ModuleStateMut {
         ModuleStateMut {
-            steps: StepsMut::from_frozen(&self.steps),
-            checked: AtomicEpoch::new(self.epochs.checked),
+            steps: StepsMut::from_frozen(&self.steps, self.epochs.checked),
             computed_dirty: AtomicComputedDirty::new(self.epochs.computed, self.dirty),
             require: AtomicRequire::new(self.require),
             computing: Mutex::new(false),
@@ -103,7 +101,6 @@ impl ModuleState {
 #[derive(Debug)]
 pub(crate) struct ModuleStateMut {
     steps: StepsMut,
-    checked: AtomicEpoch,
     computed_dirty: AtomicComputedDirty,
     require: AtomicRequire,
     /// True when a thread is computing or cleaning this module.
@@ -115,8 +112,7 @@ pub(crate) struct ModuleStateMut {
 impl ModuleStateMut {
     pub(crate) fn new(require: Require, now: Epoch) -> Self {
         Self {
-            steps: StepsMut::new(),
-            checked: AtomicEpoch::new(now),
+            steps: StepsMut::new(now),
             computed_dirty: AtomicComputedDirty::new(now, Dirty::default()),
             require: AtomicRequire::new(require),
             computing: Mutex::new(false),
@@ -127,7 +123,7 @@ impl ModuleStateMut {
     // --- Read API ---
 
     pub(crate) fn is_checked(&self, now: Epoch) -> bool {
-        self.checked.load() == now
+        self.steps.is_checked(now)
     }
 
     pub(crate) fn next_step(&self) -> Option<Step> {
@@ -270,7 +266,7 @@ impl ModuleStateMut {
         ModuleState {
             require: self.require(),
             epochs: Epochs {
-                checked: self.checked.load(),
+                checked: self.steps.checked(),
                 computed,
             },
             dirty,
@@ -432,7 +428,7 @@ impl CleanGuard<'_> {
         // Release-store checked: this is the synchronization point.
         // Any reader that subsequently observes `checked == now` via
         // acquire-load is guaranteed to see all the writes above.
-        self.state.checked.store(now);
+        self.state.steps.set_checked(now);
     }
 
     /// Finish clean without rebuild: module was not actually dirty.
@@ -440,7 +436,7 @@ impl CleanGuard<'_> {
     /// consumed via `take_dirty_*` by the caller.
     pub(crate) fn finish_clean(&self, now: Epoch) {
         // Release-store checked: synchronization point for readers.
-        self.state.checked.store(now);
+        self.state.steps.set_checked(now);
     }
 }
 

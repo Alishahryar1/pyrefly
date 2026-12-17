@@ -41,6 +41,8 @@ use crate::module::partial::check_partial_directives;
 use crate::module::partial::resolve_upstream_imports;
 use crate::solver::solver::Solver;
 use crate::solver::solver::SolverConfig;
+use crate::state::epoch::AtomicEpoch;
+use crate::state::epoch::Epoch;
 use crate::state::errors::ModuleRanges;
 use crate::state::load::Load;
 use crate::state::memory::MemoryFilesLookup;
@@ -312,6 +314,8 @@ macro_rules! compute_step {
 /// handoff. Do not make these fields public.
 #[derive(Debug)]
 pub(crate) struct StepsMut {
+    /// The epoch the module was last cleaned in.
+    checked: AtomicEpoch,
     current_step: AtomicStep,
     load: StepSlot<Load>,
     ast: StepSlot<ParsedModule>,
@@ -321,9 +325,10 @@ pub(crate) struct StepsMut {
 }
 
 impl StepsMut {
-    /// Create from frozen `Steps`.
-    pub(crate) fn from_frozen(steps: &Steps) -> Self {
+    /// Create from frozen `Steps`, checked in epoch `checked`.
+    pub(crate) fn from_frozen(steps: &Steps, checked: Epoch) -> Self {
         Self {
+            checked: AtomicEpoch::new(checked),
             current_step: AtomicStep::new(steps.last_step),
             load: StepSlot::new(steps.load.dupe()),
             ast: StepSlot::new(steps.ast.dupe()),
@@ -333,30 +338,36 @@ impl StepsMut {
         }
     }
 
-    /// Create an empty `StepsMut` with no steps computed.
-    pub(crate) fn new() -> Self {
-        Self {
-            current_step: AtomicStep::new(None),
-            load: StepSlot::new(None),
-            ast: StepSlot::new(None),
-            exports: StepSlot::new(None),
-            answers: StepSlot::new(None),
-            solutions: StepSlot::new(None),
-        }
+    /// Create an empty `StepsMut` with no steps computed, checked in epoch `checked`.
+    pub(crate) fn new(checked: Epoch) -> Self {
+        Self::from_frozen(&Steps::default(), checked)
     }
 
     /// Create a `StepsMut` with pre-computed load data, marking the Load
     /// step as completed. Used by `report_timings` to re-run subsequent
     /// steps without re-doing I/O.
     pub(crate) fn new_loaded(load: Arc<Load>) -> Self {
-        Self {
-            current_step: AtomicStep::new(Some(Step::Load)),
-            load: StepSlot::new(Some(load)),
-            ast: StepSlot::new(None),
-            exports: StepSlot::new(None),
-            answers: StepSlot::new(None),
-            solutions: StepSlot::new(None),
-        }
+        Self::from_frozen(
+            &Steps {
+                last_step: Some(Step::Load),
+                load: Some(load),
+                ..Steps::default()
+            },
+            Epoch::zero(),
+        )
+    }
+
+    pub(crate) fn is_checked(&self, now: Epoch) -> bool {
+        self.checked.load() == now
+    }
+
+    pub(crate) fn checked(&self) -> Epoch {
+        self.checked.load()
+    }
+
+    /// Release-store `checked`: a reader that acquire-loads `now` sees every write before this.
+    pub(crate) fn set_checked(&self, now: Epoch) {
+        self.checked.store(now);
     }
 
     /// The next step to compute, if any.
