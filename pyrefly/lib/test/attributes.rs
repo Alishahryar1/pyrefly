@@ -2289,7 +2289,6 @@ callbacks.append(lambda: None)
 
 // https://github.com/pyrefly-org/pyrefly/issues/6019
 testcase!(
-    bug = "Reassignment binds inherited instance callbacks as methods",
     test_reassign_inherited_instance_callbacks,
     r#"
 def first(left: object, right: int) -> int:
@@ -2303,13 +2302,13 @@ class Parent:
 class Child(Parent):
     def __init__(self) -> None:
         super().__init__()
-        self.function_callback = first  # E: overrides parent class  # E: not assignable to attribute
-        self.lambda_callback = first  # E: overrides parent class  # E: not assignable to attribute
+        self.function_callback = first
+        self.lambda_callback = first
 
 Parent().function_callback(1, 2)
 Parent().lambda_callback(1, 2)
-Child().function_callback(1, 2)  # E: Expected 1 positional argument, got 2
-Child().lambda_callback(1, 2)  # E: Expected 1 positional argument, got 2
+Child().function_callback(1, 2)
+Child().lambda_callback(1, 2)
 "#,
 );
 

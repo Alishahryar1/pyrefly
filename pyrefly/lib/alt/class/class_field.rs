@@ -1736,6 +1736,21 @@ fn is_method(
     false
 }
 
+/// An inherited field and the specialization of the class that declares it.
+struct InheritedClassField<'a> {
+    field: &'a ClassField,
+    defining_class: &'a ClassType,
+}
+
+impl InheritedClassField<'_> {
+    fn specialized_type(&self) -> Type {
+        self.defining_class
+            .targs()
+            .substitution()
+            .substitute_into(self.field.ty())
+    }
+}
+
 /// Error information for class member override inconsistencies.
 struct OverrideError {
     kind: ErrorKind,
@@ -3458,20 +3473,21 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         None
     }
 
-    /// Return (type of first inherited field, first inherited annotation). May not be from the same class!
-    /// For example, in:
-    ///   class A:
-    ///     x: int
-    ///   class B(A):
-    ///     x = 0
-    ///   class C(B):
-    ///     x = 1
-    /// `get_inherited_type_and_annotation(C, 'x')` will get the type from `B` and the annotation from `A`.
-    pub(crate) fn get_inherited_type_and_annotation(
+    pub(crate) fn get_inherited_annotation(
         &self,
         class: &Class,
         name: &Name,
-    ) -> (Option<Type>, Option<Annotation>) {
+    ) -> Option<Annotation> {
+        self.get_inherited_field_and_annotation(class, name).1
+    }
+
+    /// Find the first inherited field and the first inherited annotation in MRO order.
+    /// These can come from different classes: a nearer field need not have an annotation.
+    fn get_inherited_field_and_annotation(
+        &self,
+        class: &Class,
+        name: &Name,
+    ) -> (Option<InheritedClassField<'_>>, Option<Annotation>) {
         // Private (double-underscore) attributes are name-mangled at runtime and should not
         // inherit types or annotations from parent classes.
         if Ast::is_mangled_attr(name) {
@@ -3482,65 +3498,21 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .get_mro_for_class(class)
             .ancestors(self.stdlib)
             .find_map(|parent| {
-                let parent_field =
-                    self.get_field_from_current_class_only(parent.class_object(), name)?;
-                match parent_field {
-                    ClassField(ClassFieldInner::Property { ty, .. }, ..) => {
-                        if found_field.is_none() {
-                            found_field =
-                                Some(parent.targs().substitution().substitute_into(ty.clone()));
-                        }
-                        None
-                    }
-                    ClassField(ClassFieldInner::Descriptor { ty, annotation, .. }, ..) => {
-                        if found_field.is_none() {
-                            found_field =
-                                Some(parent.targs().substitution().substitute_into(ty.clone()));
-                        }
-                        annotation
-                            .clone()
-                            .map(|ann| ann.substitute_with(parent.targs().substitution()))
-                    }
-                    ClassField(ClassFieldInner::Method { ty, .. }, ..) => {
-                        if found_field.is_none() {
-                            found_field =
-                                Some(parent.targs().substitution().substitute_into(ty.clone()));
-                        }
-                        None
-                    }
-                    ClassField(ClassFieldInner::ProxyMethod { ty, .. }, ..) => {
-                        if found_field.is_none() {
-                            found_field =
-                                Some(parent.targs().substitution().substitute_into(ty.clone()));
-                        }
-                        None
-                    }
-                    ClassField(ClassFieldInner::NestedClass { ty, .. }, ..) => {
-                        if found_field.is_none() {
-                            found_field =
-                                Some(parent.targs().substitution().substitute_into(ty.clone()));
-                        }
-                        // Nested classes don't have annotations
-                        None
-                    }
-                    ClassField(ClassFieldInner::ClassAttribute { ty, annotation, .. }, ..) => {
-                        if found_field.is_none() {
-                            found_field =
-                                Some(parent.targs().substitution().substitute_into(ty.clone()));
-                        }
-                        annotation
-                            .clone()
-                            .map(|ann| ann.substitute_with(parent.targs().substitution()))
-                    }
-                    ClassField(ClassFieldInner::InstanceAttribute { ty, annotation, .. }, ..) => {
-                        if found_field.is_none() {
-                            found_field =
-                                Some(parent.targs().substitution().substitute_into(ty.clone()));
-                        }
-                        annotation
-                            .clone()
-                            .map(|ann| ann.substitute_with(parent.targs().substitution()))
-                    }
+                let field = self.get_field_from_current_class_only(parent.class_object(), name)?;
+                found_field.get_or_insert(InheritedClassField {
+                    field,
+                    defining_class: parent,
+                });
+                match &field.0 {
+                    ClassFieldInner::Descriptor { annotation, .. }
+                    | ClassFieldInner::ClassAttribute { annotation, .. }
+                    | ClassFieldInner::InstanceAttribute { annotation, .. } => annotation
+                        .clone()
+                        .map(|ann| ann.substitute_with(parent.targs().substitution())),
+                    ClassFieldInner::Property { .. }
+                    | ClassFieldInner::Method { .. }
+                    | ClassFieldInner::ProxyMethod { .. }
+                    | ClassFieldInner::NestedClass { .. } => None,
                 }
             });
         (found_field, annotation)
@@ -3601,8 +3573,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
         }
         // Otherwise, analyze the value to determine the type
-        let (inherited_ty, inherited_annotation) =
-            self.get_inherited_type_and_annotation(class, name);
+        let (inherited_field, inherited_annotation) =
+            self.get_inherited_field_and_annotation(class, name);
         if !inferred_from_method
             && direct_annotation.is_none()
             && self.get_metadata_for_class(class).is_django_model()
@@ -3634,7 +3606,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             });
             return (manager, annotation, IsInherited::Maybe);
         }
-        let mut is_inherited = if inherited_ty.is_none() {
+        let mut is_inherited = if inherited_field.is_none() {
             IsInherited::No
         } else {
             IsInherited::Maybe
@@ -3662,7 +3634,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         );
         let inferred_ty = match value {
             ExprOrBinding::Expr(e) => {
-                match inherited_ty {
+                match inherited_field {
                     // Only a class-body None value disables the iteration slot. Instance-only
                     // attributes keep ordinary optional-attribute inference.
                     _ if !inferred_from_method
@@ -3671,12 +3643,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     {
                         self.heap.mk_none()
                     }
-                    Some(inherited_ty) if inferred_from_method => {
-                        // Inherit the previous type of the attribute if the only declaration-like
-                        // thing the current class does is assign to the attribute in a method.
-                        // If the attribute is a method, bind it to `Self`, so that each subclass
-                        // binds it to its own instances.
-                        if inherited_ty
+                    Some(inherited) if inferred_from_method => {
+                        // Reassignment keeps the inherited type. Only methods bind; a function
+                        // stored on an instance is a plain value.
+                        let inherited_ty = inherited.specialized_type();
+                        if !matches!(inherited.field.0, ClassFieldInner::Method { .. }) {
+                            inherited_ty
+                        } else if inherited_ty
                             .toplevel_func_metadata()
                             .is_some_and(|m| m.flags.is_classmethod)
                         {
@@ -3688,6 +3661,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             )
                             .into_inner()
                         } else {
+                            // Keep the receiver as Self so further subclasses can rebind it.
                             make_bound_method(
                                 self,
                                 &Instance::of_self_type(
@@ -3698,14 +3672,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             .into_inner()
                         }
                     }
-                    Some(inherited_ty)
+                    Some(inherited)
                         if inherited_annotation.is_none() && direct_annotation.is_none() =>
                     {
                         // If there are no explicit annotations, use the inherited type as a contextual hint.
                         let errors2 = self.error_collector();
                         self.attribute_expr_infer(
                             e,
-                            Some(&Annotation::new_type(inherited_ty.clone())),
+                            Some(&Annotation::new_type(inherited.specialized_type())),
                             name,
                             &errors2,
                         );
@@ -3943,8 +3917,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ) // Methods are not dataclass fields
             || (!field.has_explicit_annotation()
                 && self
-                    .get_inherited_type_and_annotation(cls, name)
-                    .1
+                    .get_inherited_annotation(cls, name)
                     .is_some_and(|annot| annot.has_qualifier(&Qualifier::ClassVar)))
         {
             DataclassMember::NotAField

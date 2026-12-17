@@ -5644,8 +5644,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // checks the value against the inherited annotation.
                 let inherited_ty = class_key.and_then(|k| {
                     let cls = self.get_idx(k).0?;
-                    self.get_inherited_type_and_annotation(&cls, name)
-                        .1
+                    self.get_inherited_annotation(&cls, name)
                         .map(|annot| annot.get_type().clone())
                 });
                 let hint = inherited_ty.as_ref().map(|ty| HintRef::new(ty, None));
