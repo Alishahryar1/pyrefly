@@ -120,6 +120,7 @@ mod unnecessary_type_conversion;
 mod unsafe_multiple_inheritance;
 mod untyped_def_behaviors;
 mod unused_call_result;
+mod use_def;
 pub(crate) mod util;
 mod var_resolution;
 mod variance_inference;

@@ -59,6 +59,7 @@ use crate::binding::binding::LambdaKind;
 use crate::binding::binding::LinkedKey;
 use crate::binding::binding::NarrowUseLocation;
 use crate::binding::binding::PrivateAttributeAccessCheck;
+use crate::binding::binding::ReadInitialization;
 use crate::binding::binding::SuperStyle;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::bindings::InitializationStatus;
@@ -445,7 +446,21 @@ impl<'a> BindingsBuilder<'a> {
                 }
                 // Uninitialized local errors are only reported in usage contexts that check
                 // initialization, and never in stubs.
-                if usage.checks_initialization() && !self.module_info.path().is_interface() {
+                let checks_initialization =
+                    usage.checks_initialization() && !self.module_info.path().is_interface();
+                let initialization = if checks_initialization {
+                    match &is_initialized {
+                        InitializationStatus::Initialized => ReadInitialization::Set,
+                        InitializationStatus::PossiblyUninitialized => {
+                            ReadInitialization::PossiblyUnset
+                        }
+                        InitializationStatus::Uninitialized => ReadInitialization::Unset,
+                        InitializationStatus::Deferred(_) => ReadInitialization::Deferred,
+                    }
+                } else {
+                    ReadInitialization::NotChecked
+                };
+                if checks_initialization {
                     if let InitializationStatus::Deferred(unset_nodes) = &is_initialized {
                         // Defer the uninitialized check to solve time.
                         // At solve time, we'll check whether any path on which it is unset reaches here.
@@ -478,7 +493,14 @@ impl<'a> BindingsBuilder<'a> {
                 if promote {
                     self.promote_ranges.insert(name.range);
                 }
-                self.defer_bound_name(short_name, lookup_result_idx, value_idx, usage, promote);
+                self.defer_bound_name(
+                    short_name,
+                    lookup_result_idx,
+                    value_idx,
+                    usage,
+                    promote,
+                    initialization,
+                );
             }
             NameLookupResult::NotFound => {
                 if self.scopes.is_definitely_unreachable() {

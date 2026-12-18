@@ -29,3 +29,4 @@ pub(crate) mod shape_type;
 pub(crate) mod stmt;
 pub(crate) mod table;
 mod target;
+pub(crate) mod use_def;

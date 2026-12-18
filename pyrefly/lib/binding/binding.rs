@@ -1926,11 +1926,33 @@ pub(crate) enum ReadKind {
     Computed,
 }
 
-/// The entry of a read in the read table: the key whose answer is the read's type.
+/// Whether a read's name is set where it is read, as the binder decided it for a read that
+/// checks it (see `InitializationStatus`). For `Deferred`, the read's
+/// `KeyExpect::UninitializedCheck` holds the paths on which it is unset, which the solver
+/// decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadInitialization {
+    NotChecked,
+    Set,
+    PossiblyUnset,
+    Unset,
+    Deferred,
+}
+
+/// The entry of a read in the read table: the key whose answer is the read's type, and whether
+/// its name is set there.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReadEntry {
     pub(crate) target: Idx<Key>,
     pub(crate) kind: ReadKind,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "The use-def queries have no consumer outside their tests yet."
+        )
+    )]
+    pub(crate) initialization: ReadInitialization,
 }
 
 impl DisplayWith<Bindings> for ReadEntry {

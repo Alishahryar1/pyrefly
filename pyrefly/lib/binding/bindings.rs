@@ -128,6 +128,7 @@ use crate::binding::binding::LastStmt;
 use crate::binding::binding::LegacyTypeParamsSignature;
 use crate::binding::binding::NarrowUseLocation;
 use crate::binding::binding::ReadEntry;
+use crate::binding::binding::ReadInitialization;
 use crate::binding::binding::ReadKind;
 use crate::binding::binding::SuiteGate;
 use crate::binding::binding::TParamRestrictionSyntax;
@@ -650,6 +651,8 @@ struct DeferredBoundName {
     /// Information about the usage context where the lookup occurred
     usage: Usage,
     promote: bool,
+    /// Whether the read's name is set there, for a read that checks it.
+    initialization: ReadInitialization,
 }
 
 pub(crate) struct BindingsBuilder<'a> {
@@ -3163,6 +3166,7 @@ impl<'a> BindingsBuilder<'a> {
         value_idx: Option<Idx<Key>>,
         usage: &Usage,
         promote: bool,
+        initialization: ReadInitialization,
     ) {
         assert!(
             self.deferred_bound_names
@@ -3173,6 +3177,7 @@ impl<'a> BindingsBuilder<'a> {
                         value_idx,
                         usage: usage.clone(),
                         promote,
+                        initialization,
                     },
                 )
                 .is_none(),
@@ -3226,10 +3231,21 @@ impl<'a> BindingsBuilder<'a> {
     /// since promotion depends only on that key's answer. Any other binding is computed for the
     /// read alone, by the read's own `Key::ComputedRead`.
     pub(crate) fn insert_read(&mut self, read: ShortIdentifier, binding: Binding) {
+        self.insert_checked_read(read, binding, ReadInitialization::NotChecked);
+    }
+
+    /// `insert_read` for a read whose name the binder decided is set (or not) there.
+    fn insert_checked_read(
+        &mut self,
+        read: ShortIdentifier,
+        binding: Binding,
+        initialization: ReadInitialization,
+    ) {
         let entry = match binding {
             Binding::Forward(target) => ReadEntry {
                 target,
                 kind: ReadKind::Plain,
+                initialization,
             },
             Binding::PromoteForward(target) => {
                 let promoted = match self.promoted_reads.get(&target) {
@@ -3246,6 +3262,7 @@ impl<'a> BindingsBuilder<'a> {
                 ReadEntry {
                     target: promoted,
                     kind: ReadKind::Promoted,
+                    initialization,
                 }
             }
             binding => {
@@ -3257,6 +3274,7 @@ impl<'a> BindingsBuilder<'a> {
                 ReadEntry {
                     target: self.insert_binding(Key::ComputedRead(read), binding),
                     kind,
+                    initialization,
                 }
             }
         };
@@ -3274,6 +3292,7 @@ impl<'a> BindingsBuilder<'a> {
             ReadEntry {
                 target,
                 kind: ReadKind::Computed,
+                initialization: ReadInitialization::NotChecked,
             },
         );
     }
@@ -3295,19 +3314,20 @@ impl<'a> BindingsBuilder<'a> {
         ) && let Some((name, key_type_alias, tparams)) =
             self.follow_to_type_alias(deferred.lookup_result_idx)
         {
-            self.insert_read(
+            self.insert_checked_read(
                 read,
                 Binding::TypeAliasRef(Box::new(TypeAliasRefBinding {
                     name,
                     key_type_alias,
                     tparams,
                 })),
+                deferred.initialization,
             );
             return;
         }
 
-        // Follow Forward chains to find any partial type
-        let (default_idx, partial_type_info) =
+        // Follow Forward chains to find any partial type.
+        let (chain_end_idx, partial_type_info) =
             self.follow_to_partial_type(deferred.lookup_result_idx);
 
         let (target_idx, forward_to_first_use) =
@@ -3327,18 +3347,31 @@ impl<'a> BindingsBuilder<'a> {
                 // semantic read can still become the first use for pinning.
                 // A partial type read forwards to the NameAssign, or to the join it reads the
                 // NameAssign through, whose definition the solver looks up.
-                if default_idx != def_idx {
-                    self.first_use_joins.insert(default_idx, def_idx);
+                if chain_end_idx != def_idx {
+                    self.first_use_joins.insert(chain_end_idx, def_idx);
                 }
-                (default_idx, true)
+                (chain_end_idx, true)
             } else {
-                (default_idx, false)
+                // A read's target is the end of its lookup's forward chain, but not past a
+                // definition: one whose binding takes its value from another key, such as a
+                // comprehension's target, is still where the name is set.
+                let mut target = deferred.lookup_result_idx;
+                while target != chain_end_idx
+                    && !matches!(self.idx_to_key(target), Key::Definition(_))
+                    && let Some(next) = self
+                        .idx_to_binding(target)
+                        .and_then(Binding::forward_target)
+                {
+                    target = next;
+                }
+                (target, false)
             };
 
         let binding = if forward_to_first_use {
             Binding::ForwardToFirstUse(target_idx)
         } else if deferred.usage.is_static()
-            && let Some(Binding::ClassDef(class_idx, decorators)) = self.idx_to_binding(target_idx)
+            && let Some(Binding::ClassDef(class_idx, decorators)) =
+                self.idx_to_binding(chain_end_idx)
             && decorators.iter().any(|decorator| {
                 self.idx_to_key(*decorator)
                     .range()
@@ -3349,7 +3382,7 @@ impl<'a> BindingsBuilder<'a> {
             Binding::ClassDef(*class_idx, Box::new([]))
         } else if deferred.promote
             && !matches!(
-                self.idx_to_binding(target_idx),
+                self.idx_to_binding(chain_end_idx),
                 Some(
                     Binding::LambdaParameter(..)
                         | Binding::StaticLambdaParameter(_)
@@ -3363,7 +3396,7 @@ impl<'a> BindingsBuilder<'a> {
         } else {
             Binding::Forward(target_idx)
         };
-        self.insert_read(read, binding);
+        self.insert_checked_read(read, binding, deferred.initialization);
 
         if matches!(
             deferred.usage,
