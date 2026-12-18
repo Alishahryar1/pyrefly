@@ -5252,6 +5252,66 @@ def f(box: Box[Any]) -> None:
 "#,
 );
 
+testcase!(
+    bug = "Overload disambiguation drops the agreed contextual type of an inline lambda",
+    test_overload_materialization_agreed_lambda_type,
+    r#"
+from typing import Any, Callable, assert_type, overload
+
+@overload
+def choose(f: Callable[[int], int]) -> int: ...
+@overload
+def choose(f: Callable[[int], object]) -> object: ...
+def choose(f: Callable[[int], object]) -> object:
+    return f(1)
+
+def identity(x: int) -> int:
+    return x
+
+assert_type(choose(identity), int)
+assert_type(choose(lambda x: x), Any)
+assert_type(choose(f=lambda x: x), Any)
+assert_type(choose(lambda _: 123), Any)
+
+@overload
+def pair[A, B](a: Callable[[int], A], b: Callable[[int], B], /) -> tuple[A, B]: ...
+@overload
+def pair[R](*funcs: Callable[[int], R]) -> tuple[R, ...]: ...
+def pair(*funcs: Callable[[int], object]) -> tuple[object, ...]:
+    return tuple(f(1) for f in funcs)
+
+def to_str(x: int) -> str:
+    return str(x)
+
+assert_type(pair(lambda x: x, to_str), Any)
+"#,
+);
+
+testcase!(
+    test_overload_materialization_lambda_ambiguity,
+    r#"
+from typing import Any, Callable, assert_type, overload
+
+@overload
+def different_inputs(f: Callable[[int], int]) -> int: ...
+@overload
+def different_inputs(f: Callable[[str], str]) -> str: ...
+def different_inputs(f: Callable[[int], int] | Callable[[str], str]) -> int | str: ...
+
+assert_type(different_inputs(lambda x: x), Any)
+
+@overload
+def different_returns(f: Callable[[int], int]) -> int: ...
+@overload
+def different_returns(f: Callable[[int], str]) -> str: ...
+def different_returns(f: Callable[[int], int | str]) -> int | str:
+    return f(1)
+
+def genuinely_gradual(value: Any) -> None:
+    assert_type(different_returns(lambda _: value), Any)
+"#,
+);
+
 // https://github.com/pyrefly-org/pyrefly/issues/5396
 testcase!(
     test_overload_lambda_parameter_after_boolop,
