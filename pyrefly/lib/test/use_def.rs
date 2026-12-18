@@ -5,13 +5,18 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Tests of use-def information (`Bindings::reaching_definitions`). Each expectation lists, for
+//! Tests of use-def information (`UseDefWalk::reaching_definitions`). Each expectation lists, for
 //! every name read in source order, `line:column name: <definitions>`, where a definition is its
 //! `line:column` (with its kind when it is not an assignment).
 
+use std::ops::ControlFlow;
+
+use pyrefly_python::short_identifier::ShortIdentifier;
 use ruff_text_size::Ranged;
 
+use crate::binding::bindings::Bindings;
 use crate::binding::bindings::InitializationStatus;
+use crate::binding::use_def::UseDefWalk;
 use crate::state::require::Require;
 use crate::test::util::mk_multi_file_state;
 
@@ -939,4 +944,183 @@ class Accumulate:
 7:15 y: 6:13, 8:9
 "#,
     );
+}
+
+// Every read after one of many `if` statements that narrow a name shares the chain of their joins,
+// which the walks of later reads stop short of once an earlier walk recorded it.
+#[test]
+fn test_long_chain_of_narrows() {
+    let narrows = "    if x is not None:\n        pass\n    print(x)\n".repeat(50);
+    let listing = use_def(&format!(
+        "def f(c: bool, x: int | None):\n    if c:\n        x = 1\n{narrows}"
+    ));
+    let reads: Vec<&str> = listing.lines().collect();
+    assert_eq!(
+        reads.len(),
+        101,
+        "a read of `c`, and two reads of `x` for each `if`"
+    );
+    assert_eq!(reads[0], "2:8 c: parameter 1:7");
+    for read in &reads[1..] {
+        assert!(read.ends_with(" x: parameter 1:16, 3:9"), "{read}");
+    }
+}
+
+/// The bindings of `code` as a module `main`, for `check`.
+fn with_bindings(code: &str, check: impl FnOnce(&Bindings)) {
+    let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, false);
+    let answers = state
+        .transaction()
+        .get_answers(handles.get("main").unwrap())
+        .unwrap();
+    check(answers.bindings());
+}
+
+/// The name read at `line:column`.
+fn read_at(bindings: &Bindings, at: &str) -> ShortIdentifier {
+    let module = bindings.module();
+    bindings
+        .reads()
+        .map(|(read, _)| read)
+        .find(|read| module.display_pos(read.range().start()).to_string() == at)
+        .expect("a name read at the position")
+}
+
+/// The `line:column` of each definition that `walk` finds for `read`, in source order.
+fn definitions_of(
+    walk: &mut UseDefWalk,
+    bindings: &Bindings,
+    read: ShortIdentifier,
+) -> Vec<String> {
+    walk.reaching_definitions(read)
+        .expect("a read of the module")
+        .iter()
+        .map(|idx| {
+            bindings
+                .module()
+                .display_pos(bindings.idx_to_key(*idx).range().start())
+                .to_string()
+        })
+        .collect()
+}
+
+/// The `line:column` of the first definition that `walk` finds for `read`, stopping there.
+fn first_end(walk: &mut UseDefWalk, bindings: &Bindings, read: ShortIdentifier) -> String {
+    let mut first = None;
+    let _ = walk.walk(bindings.read_target(read).unwrap(), |idx| {
+        first = Some(idx);
+        ControlFlow::Break(())
+    });
+    let first = first.expect("an end of the walk");
+    bindings
+        .module()
+        .display_pos(bindings.idx_to_key(first).range().start())
+        .to_string()
+}
+
+// A walk that stops at the first end it finds gets, for a read in a loop, the value from before the
+// loop rather than the one that the loop's back edge carries.
+#[test]
+fn test_first_end_of_a_read_in_a_loop() {
+    with_bindings(
+        "def check() -> bool: ...\nh = 0\nwhile check():\n    print(h)\n    h += 1\n",
+        |bindings| {
+            let read = read_at(bindings, "4:11");
+            assert_eq!(first_end(&mut bindings.use_def(), bindings, read), "2:1");
+        },
+    );
+}
+
+/// A function whose `x` is set before an `if`, set again in its body, and narrowed by `n` and then
+/// `m` more `if` statements, with a read after each group (at `5 + 2n:11` and `6 + 2n + 2m:11`).
+fn narrowed_join(n: usize, m: usize) -> String {
+    let narrows = |count: usize| "    if x is not None:\n        pass\n".repeat(count);
+    format!(
+        "def f(c: bool, x: int | None) -> None:\n    x = 0\n    if c:\n        x = 1\n{}    print(x)\n{}    print(x)\n",
+        narrows(n),
+        narrows(m)
+    )
+}
+
+// A walk that stops at its first end finds the same end with a `UseDefWalk` that recorded the chain
+// above a join as with a fresh one, although the join's first branch is not its first definition
+// in source order.
+#[test]
+fn test_first_end_past_a_recorded_chain() {
+    with_bindings(&narrowed_join(12, 3), |bindings| {
+        let (first, second) = (read_at(bindings, "29:11"), read_at(bindings, "36:11"));
+        let fresh = first_end(&mut bindings.use_def(), bindings, second);
+        assert_eq!(
+            fresh, "4:9",
+            "the join's first branch is the assignment in the `if`"
+        );
+        let mut walk = bindings.use_def();
+        assert_eq!(definitions_of(&mut walk, bindings, first), ["2:5", "4:9"]);
+        assert_eq!(first_end(&mut walk, bindings, second), fresh);
+    });
+}
+
+// A later walk along the chain that a walk stopped early by its callback passed finds every
+// definition.
+#[test]
+fn test_full_walk_after_an_early_stop() {
+    with_bindings(&narrowed_join(12, 3), |bindings| {
+        let (first, second) = (read_at(bindings, "29:11"), read_at(bindings, "36:11"));
+        let mut walk = bindings.use_def();
+        assert_eq!(first_end(&mut walk, bindings, first), "4:9");
+        assert_eq!(definitions_of(&mut walk, bindings, second), ["2:5", "4:9"]);
+    });
+}
+
+// A walk records where every long chain of single steps that it passes ends, not only its first,
+// so that later walks skip chains below a join as well as above it.
+#[test]
+fn test_chains_above_and_below_a_join() {
+    let narrows = "    if x is not None:\n        pass\n".repeat(12);
+    let code = format!(
+        "def f(c: bool, x: int | None) -> None:\n    x = 0\n{narrows}    if c:\n        x = 1\n{narrows}    print(x)\n    print(x)\n"
+    );
+    with_bindings(&code, |bindings| {
+        let (first, second) = (read_at(bindings, "53:11"), read_at(bindings, "54:11"));
+        let mut walk = bindings.use_def();
+        assert_eq!(definitions_of(&mut walk, bindings, first), ["2:5", "28:9"]);
+        assert_eq!(
+            walk.recorded_chain_keys(),
+            10,
+            "the 5 keys past 8 steps of each of the two chains"
+        );
+        assert_eq!(definitions_of(&mut walk, bindings, second), ["2:5", "28:9"]);
+        assert_eq!(walk.recorded_chain_keys(), 10);
+    });
+}
+
+// The records of the walks of every read of a module hold at most one key for each key of its
+// chains of single steps, although the definitions that reach a read here grow with the number of
+// `if` statements before it.
+#[test]
+fn test_recorded_chains_stay_linear() {
+    let n = 200;
+    let group = |i: usize| {
+        format!(
+            "    if c:\n        x = {i}\n{}    print(x)\n",
+            "    if x is not None:\n        pass\n".repeat(8)
+        )
+    };
+    let code = format!(
+        "def f(c: bool, x: int | None) -> None:\n{}",
+        (0..n).map(group).collect::<String>()
+    );
+    with_bindings(&code, |bindings| {
+        let mut reads: Vec<ShortIdentifier> = bindings.reads().map(|(read, _)| read).collect();
+        reads.sort_by_key(|read| read.range().start());
+        let mut walk = bindings.use_def();
+        for read in reads {
+            walk.reaching_definitions(read);
+        }
+        assert!(
+            walk.recorded_chain_keys() <= 8 * n,
+            "{} recorded keys for {n} `if` statements",
+            walk.recorded_chain_keys()
+        );
+    });
 }

@@ -41,12 +41,14 @@ use std::sync::LazyLock;
 
 use criterion::Bencher;
 use criterion::Criterion;
+use criterion::Throughput;
 use criterion::criterion_group;
 use criterion::criterion_main;
 use dupe::Dupe;
 use pyrefly::library::library::library::library::FileContents;
 use pyrefly::library::library::library::library::Require;
 use pyrefly::library::library::library::library::State;
+use pyrefly::library::library::library::library::UseDefBench;
 use pyrefly_build::handle::Handle;
 use pyrefly_config::config::ConfigFile;
 use pyrefly_config::error_kind::ErrorKind;
@@ -1967,6 +1969,114 @@ fn flow_merges(c: &mut Criterion) {
     group.finish();
 }
 
+/// A module whose function `f` has `body`, with the names that the use-def shapes read.
+fn use_def_module(body: &str) -> String {
+    format!(
+        "from contextlib import nullcontext\n\
+         class C:\n    a: int = 0\n\
+         def g() -> int | None: ...\n\
+         def f(c: int, xs: list[int]) -> None:\n{body}"
+    )
+}
+
+/// The shapes that `use_def_walk` measures, each with its number of repetitions.
+fn use_def_shapes() -> Vec<(String, String)> {
+    let shape = |name: &str, n: usize, head: &str, each: &dyn Fn(usize) -> String| {
+        let mut body = head.to_owned();
+        for i in 0..n {
+            body.push_str(&each(i));
+        }
+        (format!("{name}_{n}"), use_def_module(&body))
+    };
+    let mut shapes = vec![
+        // A chain of assignments, each read seeing one definition.
+        shape("straight_line", 5000, "    x0 = c\n", &|i| {
+            format!("    x{} = x{i}\n", i + 1)
+        }),
+        // Joins of two definitions, under `if` statements that each narrow `c`.
+        shape("branches", 5000, "", &|i| {
+            format!("    if c:\n        x{i} = 1\n    else:\n        x{i} = 2\n    print(x{i})\n")
+        }),
+        // Names that a loop sets, read in the loop where the path entering it leaves them unset.
+        shape("loops", 5000, "", &|i| {
+            format!("    for v in xs:\n        if v:\n            y{i} = v\n        print(y{i})\n")
+        }),
+        // The joins after `with` statements whose bodies write an attribute of the name.
+        shape("with_writes", 2000, "    x = C()\n", &|_| {
+            "    with nullcontext():\n        x.a = 1\n    print(x)\n".to_owned()
+        }),
+        // Erroring code: names found nowhere, reads after a `del`, reads after a `del` of an
+        // attribute, and reads in unreachable code.
+        shape("unbound", 5000, "", &|i| format!("    print(missing{i})\n")),
+        shape("deletes", 5000, "", &|i| {
+            format!("    x{i} = 1\n    del x{i}\n    print(x{i})\n")
+        }),
+        shape("attribute_deletes", 5000, "    x = C()\n", &|_| {
+            "    del x.a\n    print(x)\n".to_owned()
+        }),
+        shape("unreachable", 5000, "    x = c\n    return\n", &|_| {
+            "    print(x)\n".to_owned()
+        }),
+    ];
+    // Chains that each read may walk back through, at three sizes, to show whether the cost of a
+    // read grows with the chain.
+    for n in [1000, 5000, 10000] {
+        shapes.push(shape("narrows", n, "    x = g()\n", &|_| {
+            "    if x is not None:\n        pass\n    print(x)\n".to_owned()
+        }));
+        shapes.push(shape("attribute_writes", n, "    x = C()\n", &|i| {
+            format!("    x.a = {i}\n    print(x)\n")
+        }));
+        shapes.push(shape("item_writes", n, "    x = {}\n", &|i| {
+            format!("    x[{i}] = {i}\n    print(x)\n")
+        }));
+        shapes.push(shape(
+            "elif_chain",
+            n,
+            "    if c == -1:\n        x = -1\n",
+            &|i| format!("    elif c == {i}:\n        x = {i}\n"),
+        ));
+    }
+    // A chain of narrows above a join of 16 definitions, with a read after each narrow.
+    let wide_join: String = iter::once("    if c == 0:\n        x = 0\n".to_owned())
+        .chain((1..15).map(|i| format!("    elif c == {i}:\n        x = {i}\n")))
+        .chain(iter::once("    else:\n        x = 15\n".to_owned()))
+        .collect();
+    shapes.push(shape(
+        "narrows_above_a_wide_join",
+        10000,
+        &wide_join,
+        &|_| "    if x is not None:\n        pass\n    print(x)\n".to_owned(),
+    ));
+    // The assignment in each `if` reaches every later read, so the cost of a read grows with the
+    // number of `if` statements before it, here with and without 8 narrows after each `if`.
+    for n in [250, 500, 1000] {
+        shapes.push(shape("sequential_ifs", n, "    x = 0\n", &|i| {
+            format!("    if c:\n        x = {i}\n    print(x)\n")
+        }));
+        shapes.push(shape("ifs_between_narrows", n, "    x = g()\n", &|i| {
+            format!(
+                "    if c:\n        x = {i}\n{}    print(x)\n",
+                "    if x is not None:\n        pass\n".repeat(8)
+            )
+        }));
+    }
+    shapes
+}
+
+/// Walking every name read of a module to the definitions that reach it, over generated modules
+/// that each stress one shape of the bindings. The module is bound once, before the measurement,
+/// without solving it, and the throughput is in reads.
+fn use_def_walk(c: &mut Criterion) {
+    let mut group = c.benchmark_group("use_def_walk");
+    for (name, source) in use_def_shapes() {
+        let walk = UseDefBench::new(&source);
+        group.throughput(Throughput::Elements(walk.reads() as u64));
+        group.bench_function(name, |b| b.iter(|| black_box(walk.walk_every_read())));
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     attribute_initialization,
@@ -2008,5 +2118,6 @@ criterion_group!(
     suggestion_nested,
     suggestion_discarded_errors,
     flow_merges,
+    use_def_walk,
 );
 criterion_main!(benches);

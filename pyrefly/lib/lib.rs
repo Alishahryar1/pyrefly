@@ -73,6 +73,7 @@ pub mod library {
     pub mod library {
         pub mod library {
             pub mod library {
+                pub use crate::binding::use_def::UseDefBench;
                 pub use crate::commands::all::Command;
                 pub use crate::commands::check::CheckArgs;
                 pub use crate::commands::check::CheckResult;
