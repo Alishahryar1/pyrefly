@@ -704,7 +704,7 @@ Check out the [Pyrefly documentation](https://pyrefly.org/en/docs/) for more det
 
 The Beta release is your invitation to start using Pyrefly in real-world projects, provide feedback, and continue helping shape its future. You do not need to change how you install and upgrade Pyrefly now that we are in Beta status, the same semantic versioning format will remain in place.
 
-You can continue providing feedback as usual by [opening a GitHub issue](https://github.com/pyrefly-org/pyrefly/issues) or [joining our Discord server](https://discord.gg/Cf7mFQtW7W). In this new phase of development as we push towards our next milestone (a stable v1.0 release) we are particularly interested in hearing about how you are using Pyrefly in real production environments, including any edge cases you may encounter.
+You can continue providing feedback as usual by [opening a GitHub issue](https://github.com/pyrefly-org/pyrefly/issues) or [joining our Discord server](https://discord.gg/ysRF7sXdMW). In this new phase of development as we push towards our next milestone (a stable v1.0 release) we are particularly interested in hearing about how you are using Pyrefly in real production environments, including any edge cases you may encounter.
 
 ## Upgrade
 

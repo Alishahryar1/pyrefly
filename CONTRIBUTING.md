@@ -13,7 +13,7 @@ Welcome! We’re excited that you’re interested in contributing to Pyrefly. Wh
 To get started with contributing to Pyrefly:
 
 1. [Find](#choosing-what-to-work-on) and [claim](#repository-automation) an issue that you would like to fix. If you have encountered a problem with Pyrefly, it's perfectly acceptable to open and then claim your own issue! We recommend choosing a bug fix rather than a feature request for your first issue. If it's your first time contributing to Pyrefly, the issue claim bot will only allow you to hold one open issue at a time. This restriction is removed once you've had a contribution merged.
-1. As you work on the issue, feel free to hop over to the `#dev` channel in our [Discord](https://discord.com/invite/Cf7mFQtW7W) if you have any questions.
+1. As you work on the issue, feel free to hop over to the `#dev` channel in our [Discord](https://discord.gg/ysRF7sXdMW) if you have any questions.
 1. If you find yourself needing to make multiple fixes or improvements, we strongly recommend [splitting your work](#splitting-a-pull-request) for faster reviews.
 1. When you're ready, follow our [pull request checklist](#making-a-pull-request) to submit your code for review.
 1. If a reviewer requests changes, [address their feedback and re-request review](#responding-to-review-feedback).

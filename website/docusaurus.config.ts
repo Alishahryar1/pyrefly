@@ -89,7 +89,7 @@ function getNavBarItems() {
             className: 'navbar__icon github__link',
         },
         {
-            href: 'https://discord.gg/Cf7mFQtW7W',
+            href: 'https://discord.gg/ysRF7sXdMW',
             'aria-label': 'Discord',
             position: 'right' as const,
             className: 'navbar__icon discord__link',
@@ -550,7 +550,7 @@ const config: Config = {
                     items: [
                         {
                             label: 'Join Discord',
-                            href: 'https://discord.gg/Cf7mFQtW7W',
+                            href: 'https://discord.gg/ysRF7sXdMW',
                         },
                         {
                             label: 'Open a Github issue',

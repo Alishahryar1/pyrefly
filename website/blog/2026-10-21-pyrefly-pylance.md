@@ -75,5 +75,5 @@ Once active, the status bar shows **Diagnostics Source: Pyrefly** alongside your
 
 We're excited to see more VSCode users get access to the performance enhancements that Pyrefly can bring and we'll be continuing to work with the Microsoft Python team to make your IDE experience even better. If you have feedback on the integration we'd love to hear from you!
 
-* [Join the Pyrefly Discord](https://discord.gg/Cf7mFQtW7W)
+* [Join the Pyrefly Discord](https://discord.gg/ysRF7sXdMW)
 * [Open an issue in Pylance](https://github.com/microsoft/pylance-release)

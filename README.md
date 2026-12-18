@@ -4,7 +4,7 @@
 [![PyPI](https://img.shields.io/pypi/v/pyrefly?color=blue&label=pypi)](https://pypi.python.org/pypi/pyrefly)
 [![VS Code](https://img.shields.io/badge/VS%20Code-Marketplace-blue)](https://marketplace.visualstudio.com/items?itemName=meta.pyrefly)
 [![Open VSX](https://img.shields.io/open-vsx/dt/meta/pyrefly?color=blue&label=Open%20VSX)](https://open-vsx.org/extension/meta/pyrefly)
-[![Discord](https://img.shields.io/badge/Discord-%235865F2.svg?logo=discord&logoColor=white)](https://discord.gg/Cf7mFQtW7W)
+[![Discord](https://img.shields.io/badge/Discord-%235865F2.svg?logo=discord&logoColor=white)](https://discord.gg/ysRF7sXdMW)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
 Pyrefly is a type checker and language server for Python, written in Rust. It
@@ -71,5 +71,5 @@ and
 [architecture overview](https://github.com/pyrefly-org/pyrefly/blob/main/ARCHITECTURE.md)
 for information on how to contribute to Pyrefly.
 
-Join our [Discord](https://discord.com/invite/Cf7mFQtW7W) to chat about Pyrefly
+Join our [Discord](https://discord.gg/ysRF7sXdMW) to chat about Pyrefly
 and types. This is also where we hold biweekly office hours.

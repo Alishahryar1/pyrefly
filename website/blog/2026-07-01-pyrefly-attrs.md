@@ -161,7 +161,7 @@ and try out.
 
 Try *attrs* support in your own projects and let us know what works and what
 doesn't. You can [open an issue on GitHub](https://github.com/pyrefly-org/pyrefly/issues)
-or [connect with us on Discord](https://discord.gg/Cf7mFQtW7W).
+or [connect with us on Discord](https://discord.gg/ysRF7sXdMW).
 
 *attrs* joins Pydantic and Django in the set of libraries Pyrefly supports without
 a plugin. If there's a particular package you rely on, let us know.

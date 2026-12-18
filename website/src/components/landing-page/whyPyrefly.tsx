@@ -74,7 +74,7 @@ export default function WhyPyrefly(): React.ReactElement {
                                     'Have questions or feedback to share? Connect with us!',
                                 link: {
                                     text: 'Join our Discord →',
-                                    url: 'https://discord.gg/Cf7mFQtW7W',
+                                    url: 'https://discord.gg/ysRF7sXdMW',
                                 },
                                 onClick: () =>
                                     log(LoggingEvent.CLICK, {

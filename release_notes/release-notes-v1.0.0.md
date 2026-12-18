@@ -101,7 +101,7 @@ Going forward, we’ll switch from a weekly to monthly cadence for minor (`1.x.0
 
 - **Tensor shape checking** — Experimental support for tracking tensor dimensions through PyTorch models and catching shape mismatches statically. [Learn more](https://pyrefly.org/en/docs/tensor-shapes/).
 - **Pyrefly \+ AI agents** — Pyrefly's speed makes it a natural verification step in agentic workflows. See our guide on [adding Pyrefly to your agentic loop](https://pyrefly.org/blog/pyrefly-agentic-loop/).
-- **Continued improvements** — We'll keep expanding library support, reducing false positives, and iterating on your feedback. Let us know what you need on [GitHub](https://github.com/pyrefly-org/pyrefly/issues) or [Discord](https://discord.gg/Cf7mFQtW7W).
+- **Continued improvements** — We'll keep expanding library support, reducing false positives, and iterating on your feedback. Let us know what you need on [GitHub](https://github.com/pyrefly-org/pyrefly/issues) or [Discord](https://discord.gg/ysRF7sXdMW).
 
 ---
 

@@ -156,4 +156,4 @@ Add test cases to `test-pyrefly.toml` and `test-pyproject.toml` that exercise yo
 If you have questions about updating the schemas:
 - Check existing schema definitions for similar patterns
 - Review the [JSON Schema documentation](https://json-schema.org/)
-- Open an issue or ask on [Discord](https://discord.com/invite/Cf7mFQtW7W)
+- Open an issue or ask on [Discord](https://discord.gg/ysRF7sXdMW)

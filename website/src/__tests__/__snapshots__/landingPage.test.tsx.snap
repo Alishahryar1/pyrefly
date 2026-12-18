@@ -214,7 +214,7 @@ exports[`Home page renders external site correctly 1`] = `
                       Have questions or feedback to share? Connect with us!
                     </p>
                     <a
-                      href="https://discord.gg/Cf7mFQtW7W"
+                      href="https://discord.gg/ysRF7sXdMW"
                       target="_blank"
                     >
                       Join our Discord →
@@ -666,7 +666,7 @@ exports[`Home page renders internal site correctly 1`] = `
                       Have questions or feedback to share? Connect with us!
                     </p>
                     <a
-                      href="https://discord.gg/Cf7mFQtW7W"
+                      href="https://discord.gg/ysRF7sXdMW"
                       target="_blank"
                     >
                       Join our Discord →

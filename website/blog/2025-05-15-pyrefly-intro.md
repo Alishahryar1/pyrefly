@@ -55,7 +55,7 @@ Some [Python programs are typed](https://engineering.fb.com/2024/12/09/developer
 
 Python is open source, and hugely popular. The [Python typing specification](https://typing.python.org/en/latest/spec/) is open source, which made Pyrefly vastly easier to develop. Many of the libraries Meta contributes to are open source,( e.g., [PyTorch](https://pytorch.org/)).
 
-Pyrefly is also open source, [available on GitHub](https://github.com/pyrefly-org/pyrefly/) under the [MIT license](https://github.com/pyrefly-org/pyrefly/blob/main/LICENSE), and we encourage [pull requests](https://github.com/pyrefly-org/pyrefly/pulls) and [issue reports](https://github.com/pyrefly-org/pyrefly/issues). We also have a [Discord channel](https://discord.gg/Cf7mFQtW7W) for more free flowing discussions. We would love to build a community around Pyrefly.
+Pyrefly is also open source, [available on GitHub](https://github.com/pyrefly-org/pyrefly/) under the [MIT license](https://github.com/pyrefly-org/pyrefly/blob/main/LICENSE), and we encourage [pull requests](https://github.com/pyrefly-org/pyrefly/pulls) and [issue reports](https://github.com/pyrefly-org/pyrefly/issues). We also have a [Discord channel](https://discord.gg/ysRF7sXdMW) for more free flowing discussions. We would love to build a community around Pyrefly.
 
 ## The future of Pyrefly
 

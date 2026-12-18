@@ -86,6 +86,6 @@ A lot of it is around the question: what if we re-ran the experiment with differ
 
 ### Closing
 
-If you're interested in this problem, please reach out on [Discord](https://discord.gg/Cf7mFQtW7W). This is definitely something we're interested in continuing research about, and we'd love to collaborate on it.
+If you're interested in this problem, please reach out on [Discord](https://discord.gg/ysRF7sXdMW). This is definitely something we're interested in continuing research about, and we'd love to collaborate on it.
 
 And huge thanks to [Jia Chen](https://github.com/grievejia) for putting the experiment together, as well as the rest of the Pyrefly team and our open-source contributors for all the work that's gone into Pyrefly. Thank you.
