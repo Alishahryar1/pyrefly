@@ -861,6 +861,26 @@ impl ErrorBuilder<'_> {
         self
     }
 
+    /// Adds the errors from `collector` as detail lines, keeping each error's own detail lines
+    /// nested below its header.
+    pub(crate) fn with_errors_as_nested_details(mut self, collector: ErrorCollector) -> Self {
+        if self.active {
+            for error in collector.errors.into_inner().iter() {
+                self.details.push(error.msg_header().to_owned());
+                // `msg_details` is already indented relative to the header and `Error::new`
+                // indents every detail once more, so push one detail per line.
+                self.details.extend(
+                    error
+                        .msg_details()
+                        .into_iter()
+                        .flat_map(str::lines)
+                        .map(str::to_owned),
+                );
+            }
+        }
+        self
+    }
+
     /// Append a diagnostic's details and editor metadata without repeating its header.
     /// Duplicate details, annotations, and fixes are included once.
     pub(crate) fn with_error_details(mut self, error: &Error) -> Self {

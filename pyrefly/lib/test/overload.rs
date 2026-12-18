@@ -4852,7 +4852,6 @@ f(y=y)  # E: (x: int, y: str = ..., ...) -> int [closest match]\n    (x: str, y:
 );
 
 testcase!(
-    bug = "The closest overload diagnostic drops the selected attempt's detail",
     test_overload_closest_match_keeps_nested_details,
     r#"
 from enum import StrEnum
@@ -4868,7 +4867,9 @@ def f(t: bytes) -> str: ...
 def f(t: T | bytes) -> int | str:
     raise NotImplementedError
 
-f("a")  # E: closest match # !E: Did you mean
+# E: Argument `Literal['a']` is not assignable to parameter `t` with type `T`
+#    in function `f`\n    Did you mean `T.A`?
+f("a")
     "#,
 );
 

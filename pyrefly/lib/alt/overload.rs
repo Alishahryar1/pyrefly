@@ -962,7 +962,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             };
             builder = builder.with_detail(arity_mismatch);
         } else {
-            builder = builder.with_errors_as_details(closest_overload_call_errors);
+            builder = builder.with_errors_as_nested_details(closest_overload_call_errors);
         }
         builder.emit();
     }
