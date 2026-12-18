@@ -4085,8 +4085,8 @@ fn test_tparams_pep695_constraints_change_propagates() {
 #[test]
 fn test_tparams_pep695_default_change_propagates() {
     assert_tparams_rebuild_matches_clean(
-        "class Foo[T = int]: ...",
-        "class Foo[T = str]: ...",
+        "class Foo[T = int]:\n    value: T",
+        "class Foo[T = str]:\n    value: T",
         StaleModules::NONE,
     );
 }

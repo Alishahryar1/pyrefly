@@ -5199,8 +5199,7 @@ class Container[T]:
 }
 
 #[test]
-fn hover_on_class_type_parameter_shows_bivariant_as_invariant() {
-    // T is unused in the class body — bivariant, but displayed as invariant
+fn hover_on_unused_class_type_parameter_shows_covariance() {
     let code = r#"
 class Phantom[T]:
 #             ^
@@ -5208,8 +5207,8 @@ class Phantom[T]:
 "#;
     let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
     assert!(
-        report.contains("(type parameter) T: T@Phantom (invariant)"),
-        "Expected bivariant displayed as invariant, got: {report}"
+        report.contains("(type parameter) T: T@Phantom (covariant)"),
+        "Expected covariant hover, got: {report}"
     );
 }
 

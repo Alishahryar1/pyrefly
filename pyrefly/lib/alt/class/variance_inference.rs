@@ -243,6 +243,18 @@ impl InferenceState {
         self.direction().map_or(Variance::Bivariant, Into::into)
     }
 
+    /// Nominal comparison and inference use the same direction for an unused parameter.
+    /// For an inferred `TypeVar`, the variance inference test succeeds in both directions,
+    /// and the typing spec checks covariance first.
+    fn nominal_direction(self, param: &Quantified) -> DirectionalVariance {
+        self.direction()
+            .unwrap_or(if param.kind() == QuantifiedKind::TypeVar {
+                DirectionalVariance::Covariant
+            } else {
+                DirectionalVariance::Invariant
+            })
+    }
+
     fn merge(self, incoming: Self) -> Self {
         match (self, incoming) {
             (state, Self::Unresolved) | (Self::Unresolved, state) => state,
@@ -796,9 +808,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.discover_variance_classes(without_data_fields, class, &mut env);
         self.variance_fixpoint(without_data_fields, &mut env, VariancePhase::Structural);
 
-        // At convergence, provisional directions are real inputs to argument comparison.
-        // An unanswered slot still compares invariantly when used as a nominal argument.
-        // Preserve completed directions, then let those comparisons only strengthen them.
+        // Promote completed structural directions before accounting for the nominal
+        // ordering of unused parameters. The nominal pass can only strengthen them.
         let mut nominal = false;
         for params in env.values_mut() {
             for state in params.values_mut() {
@@ -897,9 +908,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             };
             match phase {
                 VariancePhase::Structural => state,
-                VariancePhase::Nominal => InferenceState::Grounded(
-                    state.direction().unwrap_or(DirectionalVariance::Invariant),
-                ),
+                VariancePhase::Nominal => InferenceState::Grounded(state.nominal_direction(param)),
             }
         };
         // Declarations attached to a type application can be stale after incremental edits.
@@ -933,7 +942,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let variance = inferred
                 .and_then(|params| params.get(param).copied())
                 .unwrap_or_else(|| InferenceState::from_quantified(param))
-                .effective();
+                .nominal_direction(param)
+                .into();
             let entry = result.entry(param.name().clone()).or_insert(variance);
             if *entry != variance {
                 *entry = Variance::Invariant;

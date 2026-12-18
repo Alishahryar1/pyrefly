@@ -193,7 +193,9 @@ testcase!(
 from shape_extensions import IntTuple, IntTuples, MapIntTuples
 from typing import assert_type
 
-class Tagged[Metadata, Value]: ...
+class Tagged[Metadata, Value]:
+    metadata: Metadata
+    value: Value
 
 def consume[Metadata, Shapes: IntTuples](
     values: MapIntTuples[lambda S: Tagged[Metadata, S], Shapes],
@@ -245,7 +247,9 @@ testcase!(
 from shape_extensions import IntTuple, IntTuples, MapIntTuples
 from typing import Any, Literal, assert_type, overload
 
-class Tagged[Metadata, Value]: ...
+class Tagged[Metadata, Value]:
+    metadata: Metadata
+    value: Value
 
 @overload
 def choose[Metadata, Shapes: IntTuples](

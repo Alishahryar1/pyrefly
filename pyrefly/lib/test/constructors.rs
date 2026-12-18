@@ -822,7 +822,6 @@ class C[T1]:
         pass
 def test(c: C[int]):
     C[int](c)
-    # Even though T1 is bivariant in C, we follow mypy and pyright's lead in treating it as invariant.
     C[str](c)  # E: `C[int]` is not assignable to parameter `x` with type `C[str]`
     "#,
 );
@@ -2330,6 +2329,7 @@ testcase!(
     r#"
 from typing import Self
 class G[T]:
+    value: T
     def __new__(cls, xs: list[T]) -> Self: ...
     def __init__(self, xs: list[T]) -> None: ...
 class A: ...

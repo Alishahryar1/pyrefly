@@ -43,7 +43,6 @@ class D[T]: pass
 b: A[int] = B[int]()
 c: A[int] = C()
 oops1: A[int] = D[int]()  # E: `D[int]` is not assignable to `A[int]`
-# Although T is bivariant in A, we follow mypy and pyright's lead in treating it as invariant.
 oops2: A[int] = A[str]()  # E: `A[str]` is not assignable to `A[int]`
 "#,
 );

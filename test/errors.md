@@ -445,7 +445,6 @@ $ "$JQ" -r '.errors[] | "\(.line) \(.severity) \(.name)"' "$TMPDIR/variance.json
 34 error invalid-variance
 41 error invalid-variance
 50 warn invalid-variance-data-field
-57 warn invalid-variance-data-field
 ```
 
 ```scrut
@@ -461,7 +460,6 @@ ERROR */variance.py:13:* [invalid-variance-data-field] (glob)
 ERROR */variance.py:21:* [invalid-variance-data-field] (glob)
 ERROR */variance.py:30:* [invalid-variance-data-field] (glob)
 ERROR */variance.py:50:* [invalid-variance-data-field] (glob)
-ERROR */variance.py:57:* [invalid-variance-data-field] (glob)
 [1]
 ```
 

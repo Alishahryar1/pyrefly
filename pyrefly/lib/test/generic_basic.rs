@@ -231,8 +231,8 @@ assert_type(C2[int], type[C2[int, *tuple[()]]])
 testcase!(
     test_generics_invariant,
     r#"
-from typing import Literal
-class C[T]: ...
+class C[T]:
+    value: T
 def append[T](x: C[T], y: T):
     pass
 v: C[int] = C()
