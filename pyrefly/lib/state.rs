@@ -18,6 +18,7 @@ pub(crate) mod lsp;
 mod lsp_attributes;
 mod memory;
 mod module;
+pub(crate) mod module_timings;
 pub(crate) mod notebook;
 pub(crate) mod pytest;
 pub(crate) mod require;

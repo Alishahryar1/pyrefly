@@ -174,7 +174,7 @@ const STEP_SOLUTIONS: u8 = 4;
 /// Sentinel value representing no step computed.
 const STEP_NONE: u8 = 0xFF;
 
-#[derive(Debug, Clone, Copy, Dupe, Eq, PartialEq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Dupe, Eq, PartialEq, Hash, PartialOrd, Ord)]
 #[derive(Display, Sequence)]
 pub enum Step {
     Load = STEP_LOAD as isize,
@@ -336,30 +336,11 @@ impl StepsMut {
         Self::from_frozen(&Steps::default(), checked)
     }
 
-    /// Create a `StepsMut` with pre-computed load data, marking the Load
-    /// step as completed. Used by `report_timings` to re-run subsequent
-    /// steps without re-doing I/O.
-    pub(crate) fn new_loaded(load: Arc<Load>) -> Self {
-        Self::from_frozen(
-            &Steps {
-                last_step: Some(Step::Load),
-                load: Some(load),
-                ..Steps::default()
-            },
-            Epoch::zero(),
-        )
-    }
-
     /// A writer for the module's steps.
     ///
     /// # Safety
     /// The caller holds the module's computing flag for the writer's lifetime.
     pub(crate) unsafe fn writer(&self) -> StepsWriter<'_> {
-        StepsWriter(self)
-    }
-
-    /// A writer for steps that no other thread can see.
-    pub(crate) fn writer_mut(&mut self) -> StepsWriter<'_> {
         StepsWriter(self)
     }
 
@@ -506,8 +487,7 @@ impl StepsMut {
     }
 }
 
-/// The right to compute and clean a module's steps: held by the holder of its computing flag, or by the owner
-/// of steps that no other thread can see.
+/// The right to compute and clean a module's steps, held by the holder of its computing flag.
 pub(crate) struct StepsWriter<'a>(&'a StepsMut);
 
 impl StepsWriter<'_> {

@@ -114,6 +114,7 @@ use crate::module::typeshed_third_party::typeshed_third_party;
 use crate::report;
 use crate::state::errors::BaselineGroup;
 use crate::state::load::FileContents;
+use crate::state::module_timings::ModuleTimings;
 use crate::state::require::Require;
 use crate::state::require::RequireLevels;
 use crate::state::state::CommittingTransaction;
@@ -326,7 +327,7 @@ struct OutputArgs {
     /// Experimental: generate a JSON dependency graph of all modules to the specified file. This is unstable and should only be used for debugging.
     #[arg(long, value_name = "OUTPUT_FILE")]
     dependency_graph: Option<PathBuf>,
-    /// Process each module individually to figure out how long each step takes.
+    /// Write how long the check spent on each step of each module.
     #[arg(long, value_name = "OUTPUT_FILE")]
     report_timings: Option<PathBuf>,
     /// Generate a Glean-compatible JSON file for each module
@@ -2297,6 +2298,9 @@ impl CheckArgs {
         }
         let memory_trace = MemoryUsageTrace::start(Duration::from_secs_f32(0.1));
 
+        if self.output.report_timings.is_some() {
+            transaction.set_module_timings(Some(ModuleTimings::default()));
+        }
         if let Some(pysa_directory) = &self.output.report_pysa {
             let reporter = report::pysa::PysaReporter::new(
                 pysa_directory,
@@ -2848,10 +2852,10 @@ impl CheckArgs {
             let _ = write_unconfigured_upsell(reason, &mut std::io::stderr());
         }
         if let Some(output_path) = &self.output.report_timings {
-            eprintln!("Computing timing information");
-            transaction.set_subscriber(self.output.progress_bar_style().make_subscriber());
-            transaction.report_timings(output_path)?;
-            transaction.set_subscriber(None);
+            transaction
+                .take_module_timings()
+                .expect("module timings are recorded when `--report-timings` is given")
+                .report(output_path)?;
         }
         if let Some(debug_info) = &self.output.debug_info {
             let is_javascript = debug_info.extension() == Some("js".as_ref());

@@ -12,9 +12,6 @@ use std::collections::hash_map::Entry;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
-use std::fs::File;
-use std::io::BufWriter;
-use std::io::Write;
 use std::iter;
 use std::mem;
 use std::path::Path;
@@ -81,7 +78,6 @@ use pyrefly_util::demand_tree::DemandCollector;
 use pyrefly_util::demand_tree::DemandEdge;
 use pyrefly_util::demand_tree::DemandSpan;
 use pyrefly_util::events::CategorizedEvents;
-use pyrefly_util::fs_anyhow;
 use pyrefly_util::lock::Mutex;
 use pyrefly_util::lock::RwLock;
 use pyrefly_util::locked_map::LockedMap;
@@ -105,7 +101,6 @@ use starlark_map::Hashed;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use tracing::debug;
-use tracing::info;
 use web_time::Instant;
 
 use crate::alt::answers::AnswerEntry;
@@ -180,6 +175,8 @@ use crate::state::module::CleanGuard;
 use crate::state::module::ModuleState;
 use crate::state::module::ModuleStateMut;
 use crate::state::module::ModuleStateReader;
+use crate::state::module_timings::ModuleTimings;
+use crate::state::module_timings::TimingScope;
 use crate::state::require::Require;
 #[cfg(test)]
 use crate::state::require::RequireLevels;
@@ -188,7 +185,6 @@ use crate::state::steps::ParsedModule;
 use crate::state::steps::PysaContext;
 use crate::state::steps::ReadToken;
 use crate::state::steps::Step;
-use crate::state::steps::StepsMut;
 use crate::state::subscriber::Subscriber;
 
 /// Tracks fine-grained dependency on a single exported name.
@@ -1209,6 +1205,7 @@ impl<'a> TransactionData<'a> {
                 readable,
                 timing: Default::default(),
                 demand_collector: None,
+                module_timings: None,
             })
         } else {
             Err(state_lock_blocked)
@@ -1232,6 +1229,9 @@ pub struct Transaction<'a> {
     /// [`Transaction::set_demand_collector`] before `run`; read by
     /// `TransactionHandle` event sites.
     demand_collector: Option<DemandCollector>,
+    /// The time of each step of each module, when set via [`Transaction::set_module_timings`]
+    /// before `run`.
+    module_timings: Option<ModuleTimings>,
 }
 
 impl<'a> Transaction<'a> {
@@ -1253,6 +1253,7 @@ impl<'a> Transaction<'a> {
             readable,
             timing,
             demand_collector: _,
+            module_timings: _,
         } = self;
         drop(readable);
         let mut stats = stats.into_inner();
@@ -1276,6 +1277,15 @@ impl<'a> Transaction<'a> {
     /// harvest the tree.
     pub fn set_demand_collector(&mut self, collector: Option<DemandCollector>) {
         self.demand_collector = collector;
+    }
+
+    /// Record the time of each step of each module from now on; see [`ModuleTimings`].
+    pub(crate) fn set_module_timings(&mut self, timings: Option<ModuleTimings>) {
+        self.module_timings = timings;
+    }
+
+    pub(crate) fn take_module_timings(&mut self) -> Option<ModuleTimings> {
+        self.module_timings.take()
     }
 
     /// Take the demand-tree roots collected during this run. Returns an
@@ -2139,6 +2149,8 @@ impl<'a> Transaction<'a> {
     /// This is the normal incremental path. For transitive invalidation (used when
     /// mutable dependency cycles are detected), see `invalidate_rdeps`.
     fn demand(&self, module_data: &ArcId<ModuleDataMut>, step: Step) {
+        // Cleaning and waiting for other threads belong to no step.
+        let _excluded = self.module_timings.as_ref().map(|t| t.exclude());
         let mut computed = false;
 
         // Clean the module if it hasn't been cleaned in this epoch.
@@ -2254,7 +2266,12 @@ impl<'a> Transaction<'a> {
             // Post-compute work (diffing, invalidation, eviction) runs without
             // the flag held.
             let compute_start = Timer::start();
+            let timed = self
+                .module_timings
+                .as_ref()
+                .map(|t| t.time(&module_data.handle, todo));
             let post = guard.compute(&ctx, evictable);
+            drop(timed);
             let elapsed_ns = compute_start.elapsed().as_nanos() as u64;
             let (ns_counter, count_counter) = match todo {
                 Step::Load => (&self.timing.step_load_ns, &self.timing.step_load_count),
@@ -2676,7 +2693,12 @@ impl<'a> Transaction<'a> {
             return Some((v, Some(idx)));
         }
 
-        // Slow path: need full solve_exported_key for computation.
+        // Slow path: need full solve_exported_key for computation. Solving a key early is work of
+        // the module's Solutions step.
+        let _timed = self
+            .module_timings
+            .as_ref()
+            .map(|t| t.time(&module_data.handle, Step::Solutions));
         let stdlib = self.get_stdlib(&module_data.handle);
         let lookup = self.lookup(module_data);
         let answer = answers.solve_exported_key(
@@ -3432,113 +3454,6 @@ impl<'a> Transaction<'a> {
         );
     }
 
-    pub(crate) fn report_timings(&mut self, path: &Path) -> anyhow::Result<()> {
-        let mut file = BufWriter::new(File::create(path)?);
-        writeln!(file, "Module,Step,Seconds")?;
-        file.flush()?;
-
-        // Ensure all committed modules are in self.data, so we can iterate one list
-        for h in self.readable.modules.keys() {
-            self.get_module(h);
-        }
-
-        if let Some(subscriber) = &self.data.subscriber {
-            // Start everything so we have the right size progress bar.
-            for h in self.data.updated_modules.keys() {
-                subscriber.start_work(h);
-            }
-        }
-        let mut timings: SmallMap<String, f32> = SmallMap::new();
-        for m in self.data.updated_modules.values() {
-            let mut write = |step: &dyn Display, start: Instant| -> anyhow::Result<()> {
-                let duration = start.elapsed().as_secs_f32();
-                let step = step.to_string();
-                writeln!(file, "{},{step},{duration}", m.handle.module())?;
-                // Always flush, so if a user aborts we get the timings thus-far
-                file.flush()?;
-                *timings.entry(step).or_default() += duration;
-                Ok(())
-            };
-
-            let m = self.get_module(&m.handle);
-            let mut alt = StepsMut::new_loaded(m.state.get_load(self.read_token()).unwrap());
-            let require = m.state.require();
-            let stdlib = self.get_stdlib(&m.handle);
-            let config = m.config.read();
-            let ctx = Context {
-                require,
-                key: m.handle.key(),
-                sys_info: m.handle.sys_info(),
-                memory: &self.memory_lookup(),
-                uniques: &self.data.state.uniques,
-                stdlib: &stdlib,
-                lookup: &self.lookup(m),
-                check_unannotated_defs: config.check_unannotated_defs(m.handle.path()),
-                infer_return_types: config.infer_return_types(m.handle.path()),
-                class_decorator_behavior: config.class_decorator_behavior(m.handle.path()),
-                infer_with_first_use: config.infer_with_first_use(m.handle.path()),
-                // This is a one-shot timing/diagnostic dump, so we intentionally do not
-                // store the bit on `module_data` (no later dirty.find() re-check applies).
-                tensor_shapes: self.tensor_shapes_available(&config, &m.handle, None),
-                use_shape_comments_and_stubs: config.use_shape_comments_and_stubs(),
-                strict_callable_subtyping: config.strict_callable_subtyping(m.handle.path()),
-                strict_partial_subtyping: config.strict_partial_subtyping(m.handle.path()),
-                legacy_overload_expansion: config.legacy_overload_expansion(m.handle.path()),
-                legacy_generator_send_type: config.legacy_generator_send_type(m.handle.path()),
-                treat_all_caps_as_final: config.treat_all_caps_as_final(m.handle.path()),
-                infer_param_types_from_docstring: config
-                    .infer_param_types_from_docstring(m.handle.path()),
-                reveal_type_qualified_names: config.reveal_type_qualified_names,
-                recursion_limit_config: config.recursion_limit_config(),
-                pysa_context: None,
-                cinderx_enabled: false,
-                timing: None,
-            };
-            while let Some(step) = alt.next_step() {
-                let start = Instant::now();
-                alt.writer_mut().compute(step, &ctx, false);
-                write(&step, start)?;
-                if step == Step::Exports {
-                    let start = Instant::now();
-                    let exports = alt.writer_mut().get_exports().unwrap();
-                    exports.wildcard(ctx.lookup);
-                    exports.exports(ctx.lookup);
-                    write(&"Exports-force", start)?;
-                }
-            }
-            if let Some(subscriber) = &self.data.subscriber {
-                subscriber.finish_work(
-                    self,
-                    &m.handle,
-                    &alt.writer_mut().get_load().unwrap(),
-                    false,
-                );
-            }
-        }
-        self.data.subscriber = None; // Finalize the progress bar before printing to stderr
-
-        fn line_key(x: &str) -> Option<(u64, &str)> {
-            let (_, x) = x.rsplit_once(',')?;
-            let (whole, frac) = x.split_once('.').unwrap_or((x, ""));
-            Some((whole.parse::<u64>().unwrap_or(u64::MAX), frac))
-        }
-
-        // Often what the person wants is what is taking most time, so sort that way.
-        // But sometimes they abort, so we can't just buffer the results in memory.
-        file.flush()?;
-        drop(file);
-        let contents = fs_anyhow::read_to_string(path)?;
-        let mut lines = contents.lines().collect::<Vec<_>>();
-        lines.sort_by_cached_key(|x| line_key(x));
-        lines.reverse();
-        fs_anyhow::write(path, lines.join("\n") + "\n")?;
-
-        for (step, duration) in timings {
-            info!("Step {step} took {duration:.3} seconds");
-        }
-        Ok(())
-    }
-
     /// Return the forward dependencies for each module in `handles`, filtered to
     /// only include dependencies that also appear in `handles`.
     /// Each entry maps a module's absolute filesystem path to the list of absolute
@@ -4264,6 +4179,13 @@ enum ExportStep<T> {
 }
 
 impl<'a> LookupExport for TransactionHandle<'a> {
+    fn time_exports(&self) -> Option<TimingScope<'_>> {
+        self.transaction
+            .module_timings
+            .as_ref()
+            .map(|t| t.time(&self.module_data.handle, Step::Exports))
+    }
+
     fn export_exists(&self, module: ModuleName, name: &Name) -> bool {
         self.with_exports(
             module,
@@ -5032,6 +4954,7 @@ impl State {
             sub_task_telemetry: None,
             timing: Default::default(),
             demand_collector: None,
+            module_timings: None,
             data: TransactionData {
                 state: self,
                 stdlib,
@@ -5140,6 +5063,7 @@ impl State {
                     sub_task_telemetry: _,
                     timing,
                     demand_collector: _,
+                    module_timings: _,
                     data:
                         TransactionData {
                             stdlib,
