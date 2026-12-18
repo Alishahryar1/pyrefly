@@ -5253,10 +5253,9 @@ def f(box: Box[Any]) -> None:
 );
 
 testcase!(
-    bug = "Overload disambiguation drops the agreed contextual type of an inline lambda",
     test_overload_materialization_agreed_lambda_type,
     r#"
-from typing import Any, Callable, assert_type, overload
+from typing import Callable, assert_type, overload
 
 @overload
 def choose(f: Callable[[int], int]) -> int: ...
@@ -5269,9 +5268,9 @@ def identity(x: int) -> int:
     return x
 
 assert_type(choose(identity), int)
-assert_type(choose(lambda x: x), Any)
-assert_type(choose(f=lambda x: x), Any)
-assert_type(choose(lambda _: 123), Any)
+assert_type(choose(lambda x: x), int)
+assert_type(choose(f=lambda x: x), int)
+assert_type(choose(lambda _: 123), int)
 
 @overload
 def pair[A, B](a: Callable[[int], A], b: Callable[[int], B], /) -> tuple[A, B]: ...
@@ -5283,7 +5282,7 @@ def pair(*funcs: Callable[[int], object]) -> tuple[object, ...]:
 def to_str(x: int) -> str:
     return str(x)
 
-assert_type(pair(lambda x: x, to_str), Any)
+assert_type(pair(lambda x: x, to_str), tuple[int, str])
 "#,
 );
 

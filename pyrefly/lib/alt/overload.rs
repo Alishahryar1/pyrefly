@@ -1086,22 +1086,43 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                     false
                 };
+                let materialize_agreed_lambda = |position, value: CallValue<'_>| {
+                    if !matches!(value.as_type_or_expr(), TypeOrExpr::Expr(Expr::Lambda(_))) {
+                        return None;
+                    }
+                    let mut inferred_types = matched_overloads.iter().map(|overload| {
+                        overload.argmap.arg_to_param.get(&position)?.arg_ty.as_ref()
+                    });
+                    let first = inferred_types.next()??;
+                    if first.may_contain_placeholder_var()
+                        || !inferred_types.all(|ty| ty == Some(first))
+                    {
+                        return None;
+                    }
+                    let materialized = first.materialize(self);
+                    let changed = &materialized != first;
+                    Some((owner.push(materialized), changed))
+                };
                 let self_offset = usize::from(self_obj.is_some());
-                // Materializing re-infers arguments kept as expressions, such as lambdas, without
-                // the parameter type as a hint. Each matched overload has already inferred them
-                // with its hint and recorded those errors, so errors from this inference would
-                // only be unhinted duplicates.
+                // Re-inferring an expression without a hint can manufacture gradual ambiguity.
+                // Use an agreed lambda type when available, but materialize any genuine `Any`.
+                // Suppress diagnostics from the fallback probe: each candidate was already
+                // checked with its own hint.
                 let materialize_errors = self.error_swallower();
                 let materialized_args = args
                     .iter()
                     .enumerate()
                     .map(|(i, arg)| {
-                        let (materialized_arg, arg_changed) =
-                            if should_materialize(ArgumentKey::Positional(self_offset + i)) {
-                                arg.materialize(self, &materialize_errors, &owner, self)
-                            } else {
-                                (arg.clone(), false)
-                            };
+                        let position = ArgumentKey::Positional(self_offset + i);
+                        let (materialized_arg, arg_changed) = if !should_materialize(position) {
+                            (arg.clone(), false)
+                        } else if let CallArg::Arg(value) = arg
+                            && let Some((ty, changed)) = materialize_agreed_lambda(position, *value)
+                        {
+                            (CallArg::ty(ty, arg.range()), changed)
+                        } else {
+                            arg.materialize(self, &materialize_errors, &owner, self)
+                        };
                         changed |= arg_changed;
                         materialized_arg
                     })
@@ -1110,13 +1131,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     .iter()
                     .enumerate()
                     .map(|(i, kw)| {
-                        let (materialized_kw, kw_changed) =
-                            if should_materialize(ArgumentKey::Keyword(i)) {
-                                kw.materialize(self, &materialize_errors, &owner, self)
-                            } else {
-                                (kw.clone(), false)
-                            };
-                        changed |= kw_changed;
+                        let position = ArgumentKey::Keyword(i);
+                        let (materialized_kw, arg_changed) = if !should_materialize(position) {
+                            (kw.clone(), false)
+                        } else if kw.arg.is_some()
+                            && let Some((ty, changed)) =
+                                materialize_agreed_lambda(position, kw.value)
+                        {
+                            (
+                                CallKeyword {
+                                    value: CallValue::Plain(TypeOrExpr::Type(ty, kw.value.range())),
+                                    ..kw.clone()
+                                },
+                                changed,
+                            )
+                        } else {
+                            kw.materialize(self, &materialize_errors, &owner, self)
+                        };
+                        changed |= arg_changed;
                         materialized_kw
                     })
                     .collect::<Vec<_>>();
