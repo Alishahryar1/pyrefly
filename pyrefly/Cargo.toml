@@ -50,7 +50,7 @@ name = "tsp"
 harness = false
 
 [dependencies]
-annotate-snippets = "0.12.17"
+annotate-snippets = "0.12.18"
 anstream = "1.0.1"
 anyhow = "1.0.105"
 append-only-vec = "0.1.10"
