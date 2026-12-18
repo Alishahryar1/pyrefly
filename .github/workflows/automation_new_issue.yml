@@ -90,6 +90,21 @@ jobs:
               labels.push('language-server');
             }
 
+            // SCIP issues: tag Danny
+            if (text.includes('scip')) {
+              try {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  body: 'cc @yangdanny97 for SCIP'
+                });
+                console.log(`Tagged yangdanny97 on issue #${issue.number}`);
+              } catch (error) {
+                console.log(`Failed to tag yangdanny97 on issue #${issue.number}: ${error.message}`);
+              }
+            }
+
             if (labels.length > 0) {
               for (const label of labels) {
                 try {
