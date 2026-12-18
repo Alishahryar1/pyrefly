@@ -1902,23 +1902,25 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 )));
             }
             // Non-ReadOnly fields are invariant
-            (false, false) => self.is_consistent(&got_v.ty, &want_v.ty).map_err(|_| {
+            (false, false) => self.is_consistent(&got_v.ty, &want_v.ty).map_err(|cause| {
                 SubsetError::TypedDict(Box::new(TypedDictSubsetError::InvariantFieldMismatch {
                     got: got_name.clone(),
                     got_field_ty: got_v.ty.clone(),
                     want: want_name.clone(),
                     want_field_ty: want_v.ty.clone(),
                     field: field_name.clone(),
+                    cause,
                 }))
             })?,
             // ReadOnly `want` fields are covariant
-            (_, true) => self.is_subset_eq(&got_v.ty, &want_v.ty).map_err(|_| {
+            (_, true) => self.is_subset_eq(&got_v.ty, &want_v.ty).map_err(|cause| {
                 SubsetError::TypedDict(Box::new(TypedDictSubsetError::CovariantFieldMismatch {
                     got: got_name.clone(),
                     got_field_ty: got_v.ty.clone(),
                     want: want_name.clone(),
                     want_field_ty: want_v.ty.clone(),
                     field: field_name.clone(),
+                    cause,
                 }))
             })?,
         }

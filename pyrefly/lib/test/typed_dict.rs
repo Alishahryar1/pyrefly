@@ -2055,7 +2055,6 @@ def test(xs: list[str]):
 );
 
 testcase!(
-    bug = "A field type mismatch drops the underlying protocol failure",
     test_typed_dict_field_retains_nested_protocol_failure,
     r#"
 from typing import Protocol, ReadOnly, TypedDict
@@ -2079,8 +2078,8 @@ class ReadOnlyWant(TypedDict):
     field: ReadOnly[Expected]
 
 def check(got: Got):
-    mutable: MutableWant = got  # E: Field `field` in `Got` # !E: requires attribute `parse`
-    readonly: ReadOnlyWant = got  # E: Field `field` in `Got` # !E: requires attribute `parse`
+    mutable: MutableWant = got  # E: the type of `Expected.payload`\n  Protocol `Payload` requires attribute `parse`
+    readonly: ReadOnlyWant = got  # E: the type of `Expected.payload`\n  Protocol `Payload` requires attribute `parse`
     "#,
 );
 

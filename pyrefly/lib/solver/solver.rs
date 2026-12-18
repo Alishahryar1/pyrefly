@@ -3390,6 +3390,7 @@ pub(crate) enum TypedDictSubsetError {
         want: Name,
         want_field_ty: Type,
         field: Name,
+        cause: SubsetError,
     },
     /// TypedDict covariant field type mismatch (readonly field type in `got` is not a subtype of `want`)
     CovariantFieldMismatch {
@@ -3398,12 +3399,13 @@ pub(crate) enum TypedDictSubsetError {
         want: Name,
         want_field_ty: Type,
         field: Name,
+        cause: SubsetError,
     },
 }
 
 impl TypedDictSubsetError {
-    fn to_error_msg(self, env: &dyn TypeEnv) -> String {
-        match self {
+    fn into_detail_and_cause(self, env: &dyn TypeEnv) -> (String, Option<SubsetError>) {
+        let detail = match self {
             TypedDictSubsetError::MissingField { got, want, field } => {
                 format!("Field `{field}` is present in `{want}` and absent in `{got}`")
             }
@@ -3424,23 +3426,36 @@ impl TypedDictSubsetError {
                 want,
                 want_field_ty,
                 field,
-            } => format!(
-                "Field `{field}` in `{got}` has type `{}`, which is not consistent with `{}` in `{want}` (read-write fields must have the same type)",
-                got_field_ty.deterministic_printing().display_with(env),
-                want_field_ty.deterministic_printing().display_with(env)
-            ),
+                cause,
+            } => {
+                return (
+                    format!(
+                        "Field `{field}` in `{got}` has type `{}`, which is not consistent with `{}` in `{want}` (read-write fields must have the same type)",
+                        got_field_ty.deterministic_printing().display_with(env),
+                        want_field_ty.deterministic_printing().display_with(env),
+                    ),
+                    Some(cause),
+                );
+            }
             TypedDictSubsetError::CovariantFieldMismatch {
                 got,
                 got_field_ty,
                 want,
                 want_field_ty,
                 field,
-            } => format!(
-                "Field `{field}` in `{got}` has type `{}`, which is not assignable to `{}`, the type of `{want}.{field}` (read-only fields are covariant)",
-                got_field_ty.deterministic_printing().display_with(env),
-                want_field_ty.deterministic_printing().display_with(env)
-            ),
-        }
+                cause,
+            } => {
+                return (
+                    format!(
+                        "Field `{field}` in `{got}` has type `{}`, which is not assignable to `{}`, the type of `{want}.{field}` (read-only fields are covariant)",
+                        got_field_ty.deterministic_printing().display_with(env),
+                        want_field_ty.deterministic_printing().display_with(env),
+                    ),
+                    Some(cause),
+                );
+            }
+        };
+        (detail, None)
     }
 }
 
@@ -3673,7 +3688,14 @@ impl SubsetError {
                     _ => None,
                 }
             }
-            SubsetError::TypedDict(err) => Some(err.to_error_msg(env)),
+            SubsetError::TypedDict(err) => {
+                let (detail, cause) = err.into_detail_and_cause(env);
+                details.push(detail);
+                if let Some(cause) = cause {
+                    cause.append_error_details(env, details);
+                }
+                return;
+            }
             SubsetError::OpenTypedDict(err) => Some(err.to_error_msg(env)),
             SubsetError::Shape(err) => Some(err.display_with(env).to_string()),
             SubsetError::TypeOfProtocolNeedsConcreteClass(want) => Some(format!(
