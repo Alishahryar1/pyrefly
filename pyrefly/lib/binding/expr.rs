@@ -281,6 +281,17 @@ enum TestAssertion {
 }
 
 impl TestAssertion {
+    fn symmetric_narrow_ops(
+        args: &[Expr],
+        make_op: fn(Expr) -> AtomicNarrowOp,
+    ) -> Option<NarrowOps> {
+        let arg0 = args.first()?;
+        let arg1 = args.get(1)?;
+        let mut ops = NarrowOps::from_single_narrow_op(arg0, make_op(arg1.clone()), arg0.range());
+        ops.and_single_narrow_op(arg1, make_op(arg0.clone()), arg1.range());
+        Some(ops)
+    }
+
     fn to_narrow_ops(&self, builder: &BindingsBuilder, args: &[Expr]) -> Option<NarrowOps> {
         match self {
             Self::AssertTrue if let Some(arg0) = args.first() => {
@@ -329,46 +340,10 @@ impl TestAssertion {
                     arg0.range(),
                 ))
             }
-            Self::AssertEqual
-                if let Some(arg0) = args.first()
-                    && let Some(arg1) = args.get(1) =>
-            {
-                Some(NarrowOps::from_single_narrow_op(
-                    arg0,
-                    AtomicNarrowOp::Eq(arg1.clone()),
-                    arg0.range(),
-                ))
-            }
-            Self::AssertNotEqual
-                if let Some(arg0) = args.first()
-                    && let Some(arg1) = args.get(1) =>
-            {
-                Some(NarrowOps::from_single_narrow_op(
-                    arg0,
-                    AtomicNarrowOp::NotEq(arg1.clone()),
-                    arg0.range(),
-                ))
-            }
-            Self::AssertIs
-                if let Some(arg0) = args.first()
-                    && let Some(arg1) = args.get(1) =>
-            {
-                Some(NarrowOps::from_single_narrow_op(
-                    arg0,
-                    AtomicNarrowOp::Is(arg1.clone()),
-                    arg0.range(),
-                ))
-            }
-            Self::AssertIsNot
-                if let Some(arg0) = args.first()
-                    && let Some(arg1) = args.get(1) =>
-            {
-                Some(NarrowOps::from_single_narrow_op(
-                    arg0,
-                    AtomicNarrowOp::IsNot(arg1.clone()),
-                    arg0.range(),
-                ))
-            }
+            Self::AssertEqual => Self::symmetric_narrow_ops(args, AtomicNarrowOp::Eq),
+            Self::AssertNotEqual => Self::symmetric_narrow_ops(args, AtomicNarrowOp::NotEq),
+            Self::AssertIs => Self::symmetric_narrow_ops(args, AtomicNarrowOp::Is),
+            Self::AssertIsNot => Self::symmetric_narrow_ops(args, AtomicNarrowOp::IsNot),
             Self::AssertIn
                 if let Some(arg0) = args.first()
                     && let Some(arg1) = args.get(1) =>

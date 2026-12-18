@@ -2661,14 +2661,24 @@ from typing import assert_type, Literal
 from unittest import TestCase
 def foo() -> Literal[0, 1]: ...
 class MyTest(TestCase):
-    def test_equal(self) -> None:
+    def test_equal_left(self) -> None:
         x = foo()
         self.assertEqual(x, 0)
         assert_type(x, Literal[0])
 
-    def test_not_equal(self) -> None:
+    def test_equal_right(self) -> None:
+        x = foo()
+        self.assertEqual(0, x)
+        assert_type(x, Literal[0])
+
+    def test_not_equal_left(self) -> None:
         x = foo()
         self.assertNotEqual(x, 0)
+        assert_type(x, Literal[1])
+
+    def test_not_equal_right(self) -> None:
+        x = foo()
+        self.assertNotEqual(0, x)
         assert_type(x, Literal[1])
 "#,
 );
@@ -2680,14 +2690,24 @@ from typing import assert_type, Literal
 from unittest import TestCase
 def foo() -> bool: ...
 class MyTest(TestCase):
-    def test_is(self) -> None:
+    def test_is_left(self) -> None:
         x = foo()
         self.assertIs(x, True)
         assert_type(x, Literal[True])
 
-    def test_is_not(self) -> None:
+    def test_is_right(self) -> None:
+        x = foo()
+        self.assertIs(True, x)
+        assert_type(x, Literal[True])
+
+    def test_is_not_left(self) -> None:
         x = foo()
         self.assertIsNot(x, True)
+        assert_type(x, Literal[False])
+
+    def test_is_not_right(self) -> None:
+        x = foo()
+        self.assertIsNot(True, x)
         assert_type(x, Literal[False])
 "#,
 );

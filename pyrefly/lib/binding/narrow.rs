@@ -1227,11 +1227,20 @@ impl NarrowOps {
         }
     }
 
+    pub(crate) fn and_single_narrow_op(
+        &mut self,
+        expr: &Expr,
+        op: AtomicNarrowOp,
+        range: TextRange,
+    ) {
+        for subject in expr_to_subjects(expr) {
+            self.and_atomic_for_subject(subject, op.clone(), range);
+        }
+    }
+
     pub(crate) fn from_single_narrow_op(left: &Expr, op: AtomicNarrowOp, range: TextRange) -> Self {
         let mut narrow_ops = Self::new();
-        for subject in expr_to_subjects(left) {
-            narrow_ops.and_atomic_for_subject(subject, op.clone(), range);
-        }
+        narrow_ops.and_single_narrow_op(left, op, range);
         narrow_ops
     }
 
