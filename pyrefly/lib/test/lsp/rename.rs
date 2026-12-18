@@ -3691,3 +3691,90 @@ model.py:3:     def renamed(self): pass
 "#,
     );
 }
+
+/// Every binding of a name in one function scope is the same variable, the parameter included, so
+/// rename from any of them renames all of them and every read.
+#[test]
+fn test_rename_reassigned_parameter() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "def foo(bar, c):\n    if c:\n        bar = 0\n    return bar\n"
+            )],
+            "bar"
+        ),
+        r#"From main.py:1:9, main.py:3:9, main.py:4:12:
+main.py:1: def foo(renamed, c):
+main.py:3:         renamed = 0
+main.py:4:     return renamed
+"#,
+    );
+}
+
+#[test]
+fn test_rename_reassigned_lambda_parameter() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "foo = lambda bar, c: [(bar := 0) if c else 1, bar]\n"
+            )],
+            "bar"
+        ),
+        r#"From main.py:1:14, main.py:1:24, main.py:1:47:
+main.py:1: foo = lambda renamed, c: [(renamed := 0) if c else 1, renamed]
+"#,
+    );
+}
+
+#[test]
+fn test_rename_parameter_only_read() {
+    assert_eq!(
+        rename_from_each_occurrence(&[("main.py", "def foo(bar):\n    return bar\n")], "bar"),
+        r#"From main.py:1:9, main.py:2:12:
+main.py:1: def foo(renamed):
+main.py:2:     return renamed
+"#,
+    );
+}
+
+/// A nested function that reads a reassigned parameter reads the same variable.
+#[test]
+fn test_rename_reassigned_parameter_read_in_closure() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "def foo(bar, c):\n    if c:\n        bar = 0\n    def baz():\n        return bar\n    return baz\n"
+            )],
+            "bar"
+        ),
+        r#"From main.py:1:9, main.py:3:9, main.py:5:16:
+main.py:1: def foo(renamed, c):
+main.py:3:         renamed = 0
+main.py:5:         return renamed
+"#,
+    );
+}
+
+/// A `nonlocal` declaration of a parameter makes the nested function's assignment one variable
+/// with the parameter.
+#[test]
+fn test_rename_parameter_assigned_through_nonlocal() {
+    assert_eq!(
+        rename_from_each_occurrence(
+            &[(
+                "main.py",
+                "def foo(bar):\n    def baz():\n        nonlocal bar\n        bar = 1\n    baz()\n    return bar\n"
+            )],
+            "bar"
+        ),
+        r#"From main.py:1:9, main.py:3:18, main.py:4:9, main.py:6:12:
+main.py:1: def foo(renamed):
+main.py:3:         nonlocal renamed
+main.py:4:         renamed = 1
+main.py:6:     return renamed
+"#,
+    );
+}

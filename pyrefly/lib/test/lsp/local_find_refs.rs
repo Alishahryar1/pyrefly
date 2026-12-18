@@ -1635,3 +1635,29 @@ References:
         report.trim(),
     );
 }
+
+/// Every binding of a name in one function scope is the same variable, the parameter included, so
+/// the references from any of them are all of them and every read.
+#[test]
+fn references_of_reassigned_parameter() {
+    let code = r#"
+def foo(bar, c):
+#       ^
+    if c:
+        bar = 0
+#       ^
+    return bar
+#          ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        get_test_report(state, handle, position, true)
+    });
+    let references = r#"References:
+2 | def foo(bar, c):
+            ^^^
+5 |         bar = 0
+            ^^^
+7 |     return bar
+               ^^^"#;
+    assert_eq!(report.matches(references).count(), 3, "{report}");
+}

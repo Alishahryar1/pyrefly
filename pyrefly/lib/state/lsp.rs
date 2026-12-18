@@ -592,10 +592,13 @@ fn reference_assignment_group<'a>(
         let Binding::Phi(_, branches, _) = bindings.get(idx) else {
             unreachable!("An Anywhere binding must merge assignments");
         };
-        branches
-            .iter()
-            .any(|branch| bindings.idx_to_key(branch.value_key).range() == definition_range)
-            .then_some((name_and_range.1, branches.as_ref()))
+        // The scope's static range is its first definition of the name, which the group leaves
+        // out when it is a parameter.
+        (name_and_range.1 == definition_range
+            || branches
+                .iter()
+                .any(|branch| bindings.idx_to_key(branch.value_key).range() == definition_range))
+        .then_some((name_and_range.1, branches.as_ref()))
     })
 }
 
@@ -5567,9 +5570,17 @@ impl<'a> Transaction<'a> {
         let name = Name::new(module.code_at(range));
         let assignments = |range: TextRange| {
             let (static_range, branches) = reference_assignment_group(bindings, &name, range)?;
+            // A parameter is bound before the assignments in its body, so it is the scope's
+            // static definition of the name, and the assignment group leaves it out.
+            let parameter = Key::Definition(ShortIdentifier::from_text_range(static_range));
+            let parameter = bindings
+                .key_to_idx_hashed_opt(Hashed::new(&parameter))
+                .filter(|idx| bindings.get(*idx).symbol_kind() == Some(SymbolKind::Parameter))
+                .map(|idx| bindings.idx_to_key(idx));
             let ranges = branches
                 .iter()
                 .map(|branch| bindings.idx_to_key(branch.value_key))
+                .chain(parameter)
                 .filter(|key| self.local_definition_range(handle, key).is_some())
                 .map(Ranged::range)
                 .filter(|range| module.code_at(*range) == name.as_str())
