@@ -2047,14 +2047,14 @@ from datetime import date, datetime
 d = date.today()
 dt = datetime.now()
 
-dt < d  # E: `<` is not supported between `datetime[None]` and `date`
-dt <= d  # E: `<=` is not supported between `datetime[None]` and `date`
-dt > d  # E: `>` is not supported between `datetime[None]` and `date`
-dt >= d  # E: `>=` is not supported between `datetime[None]` and `date`
-d < dt  # E: `<` is not supported between `date` and `datetime[None]`
-d <= dt  # E: `<=` is not supported between `date` and `datetime[None]`
-d > dt  # E: `>` is not supported between `date` and `datetime[None]`
-d >= dt  # E: `>=` is not supported between `date` and `datetime[None]`
+dt < d  # E: `<` is not supported between `datetime` and `date`
+dt <= d  # E: `<=` is not supported between `datetime` and `date`
+dt > d  # E: `>` is not supported between `datetime` and `date`
+dt >= d  # E: `>=` is not supported between `datetime` and `date`
+d < dt  # E: `<` is not supported between `date` and `datetime`
+d <= dt  # E: `<=` is not supported between `date` and `datetime`
+d > dt  # E: `>` is not supported between `date` and `datetime`
+d >= dt  # E: `>=` is not supported between `date` and `datetime`
 
 dt == d
 dt != d
@@ -2063,8 +2063,8 @@ dt < datetime.now()
 "#,
 );
 
-// Newer typeshed makes `datetime` generic over its `tzinfo`. The check must still apply when
-// `datetime` has type arguments that differ from its defaults.
+// Some typeshed versions make `datetime` generic over its `tzinfo`. The check must still apply
+// when `datetime` has type arguments that differ from its defaults.
 testcase!(
     test_date_datetime_comparison_generic_datetime,
     TestEnv::one(
@@ -2098,6 +2098,19 @@ def f(a: datetime, b: datetime):
     assert_type(a - b, timedelta)
     assert_type(a < b, bool)
     assert_type(a >= b, bool)
+"#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/6017
+testcase!(
+    test_datetime_subtraction_after_branch_merge,
+    r#"
+from datetime import datetime
+
+def elapsed(text: str) -> float:
+    start = datetime.fromisoformat(text)
+    now = datetime.now(start.tzinfo) if start.tzinfo else datetime.now()
+    return (now - start).total_seconds()
 "#,
 );
 

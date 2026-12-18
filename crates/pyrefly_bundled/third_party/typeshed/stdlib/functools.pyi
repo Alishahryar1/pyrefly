@@ -222,9 +222,9 @@ def cmp_to_key(mycmp: Callable[[_T, _T], int]) -> Callable[[_T], SupportsAllComp
     ...
 
 @disjoint_base
-class partial(Generic[_T]):
+class partial(Generic[_T_co]):
     @property
-    def func(self) -> Callable[..., _T]:
+    def func(self) -> Callable[..., _T_co]:
         """function object to use in future partial calls"""
         ...
     @property
@@ -235,15 +235,15 @@ class partial(Generic[_T]):
     def keywords(self) -> dict[str, Any]:
         """dictionary of keyword arguments to future partial calls"""
         ...
-    def __new__(cls, func: Callable[..., _T], /, *args: Any, **kwargs: Any) -> Self: ...
-    def __call__(self, /, *args: Any, **kwargs: Any) -> _T:
+    def __new__(cls, func: Callable[..., _T_co], /, *args: Any, **kwargs: Any) -> Self: ...
+    def __call__(self, /, *args: Any, **kwargs: Any) -> _T_co:
         """Call self as a function."""
         ...
     if sys.version_info >= (3, 14):
         @overload
         def __get__(self, instance: None, owner: type[Any] | None = None, /) -> Self: ...
         @overload
-        def __get__(self, instance: object, owner: type[Any] | None = None, /) -> Callable[..., _T]: ...
+        def __get__(self, instance: object, owner: type[Any] | None = None, /) -> Callable[..., _T_co]: ...
 
     def __class_getitem__(cls, item: Any, /) -> GenericAlias:
         """See PEP 585"""

@@ -2,7 +2,7 @@ import sys
 from _typeshed import FloatInt
 from abc import abstractmethod
 from time import struct_time
-from typing import Any, ClassVar, Final, Generic, Literal, SupportsIndex, TypeAlias, TypeVar, final, overload, type_check_only
+from typing import ClassVar, Final, Literal, SupportsIndex, TypeAlias, final, overload, type_check_only
 from typing_extensions import CapsuleType, Never, Self, deprecated, disjoint_base
 
 if sys.version_info >= (3, 11):
@@ -440,14 +440,10 @@ class timedelta:
         """Return hash(self)."""
         ...
 
-_TzInfoT = TypeVar("_TzInfoT", bound=tzinfo | None, default=Any)
-
 @disjoint_base
-class datetime(date, Generic[_TzInfoT]):
-    min: ClassVar[datetime[None]]
-    max: ClassVar[datetime[None]]
-
-    @overload
+class datetime(date):
+    min: ClassVar[datetime]
+    max: ClassVar[datetime]
     def __new__(
         cls,
         year: SupportsIndex,
@@ -457,39 +453,10 @@ class datetime(date, Generic[_TzInfoT]):
         minute: SupportsIndex = 0,
         second: SupportsIndex = 0,
         microsecond: SupportsIndex = 0,
-        tzinfo: None = None,
+        tzinfo: _TzInfo | None = None,
         *,
         fold: int = 0,
-    ) -> datetime[None]: ...
-    @overload
-    def __new__(
-        cls,
-        year: SupportsIndex,
-        month: SupportsIndex,
-        day: SupportsIndex,
-        hour: SupportsIndex = 0,
-        minute: SupportsIndex = 0,
-        second: SupportsIndex = 0,
-        microsecond: SupportsIndex = 0,
-        *,
-        tzinfo: _TzInfo,
-        fold: int = 0,
-    ) -> datetime[_TzInfo]: ...
-    @overload
-    def __new__(
-        cls,
-        year: SupportsIndex,
-        month: SupportsIndex,
-        day: SupportsIndex,
-        hour: SupportsIndex,
-        minute: SupportsIndex,
-        second: SupportsIndex,
-        microsecond: SupportsIndex,
-        tzinfo: _TzInfo,
-        *,
-        fold: int = 0,
-    ) -> datetime[_TzInfo]: ...
-
+    ) -> Self: ...
     @property
     def hour(self) -> int: ...
     @property
@@ -499,58 +466,28 @@ class datetime(date, Generic[_TzInfoT]):
     @property
     def microsecond(self) -> int: ...
     @property
-    def tzinfo(self) -> _TzInfoT: ...
+    def tzinfo(self) -> _TzInfo | None: ...
     @property
     def fold(self) -> int: ...
     # On <3.12, the name of the first parameter in the pure-Python implementation
     # didn't match the name in the C implementation,
     # meaning it is only *safe* to pass it as a keyword argument on 3.12+
     if sys.version_info >= (3, 12):
-        @overload  # type: ignore[override]
         @classmethod
-        def fromtimestamp(cls, timestamp: FloatInt, tz: None = None) -> datetime[None]:
-            """timestamp[, tz] -> tz's local time from POSIX timestamp."""
-            ...
-        @overload
-        @classmethod
-        def fromtimestamp(cls, timestamp: FloatInt, tz: _TzInfo) -> datetime[_TzInfo]:
-            """timestamp[, tz] -> tz's local time from POSIX timestamp."""
-            ...
-        @overload
-        @classmethod
-        def fromtimestamp(cls, timestamp: FloatInt, tz: _TzInfo | None) -> datetime[_TzInfo] | datetime[None]:
+        def fromtimestamp(cls, timestamp: FloatInt, tz: _TzInfo | None = None) -> Self:
             """timestamp[, tz] -> tz's local time from POSIX timestamp."""
             ...
     else:
-        @overload  # type: ignore[override]
         @classmethod
-        def fromtimestamp(cls, timestamp: FloatInt, /, tz: None = None) -> datetime[None]: ...
-        @overload
-        @classmethod
-        def fromtimestamp(cls, timestamp: FloatInt, /, tz: _TzInfo) -> datetime[_TzInfo]: ...
-        @overload
-        @classmethod
-        def fromtimestamp(cls, timestamp: FloatInt, /, tz: _TzInfo | None) -> datetime[_TzInfo] | datetime[None]: ...
-
-    # fromisoformat returns Self, but we can't specialize "Self"
-    if sys.version_info >= (3, 15):
-        @classmethod
-        def fromisoformat(cls, string: str, /) -> datetime[_TzInfo] | datetime[None]: ...  # type: ignore[override]
-    else:
-        @classmethod
-        def fromisoformat(cls, date_string: str, /) -> datetime[_TzInfo] | datetime[None]:
-            """string -> datetime from a string in most ISO 8601 formats"""
-            ...
+        def fromtimestamp(cls, timestamp: FloatInt, /, tz: _TzInfo | None = None) -> Self: ...
 
     @classmethod
-    @deprecated("Use timezone-aware objects to represent datetimes in UTC; e.g. by calling .fromtimestamp(datetime.UTC)")
-    def utcfromtimestamp(cls, t: FloatInt, /) -> datetime[None]:
+    @deprecated("Use timezone-aware objects to represent datetimes in UTC; e.g. by calling .fromtimestamp(datetime.timezone.utc)")
+    def utcfromtimestamp(cls, t: FloatInt, /) -> Self:
         """Construct a naive UTC datetime from a POSIX timestamp."""
         ...
-
-    @overload
     @classmethod
-    def now(cls, tz: None = None) -> datetime[None]:
+    def now(cls, tz: _TzInfo | None = None) -> Self:
         """
         Returns new datetime object representing current time local to tz.
 
@@ -560,44 +497,18 @@ class datetime(date, Generic[_TzInfoT]):
         If no tz is specified, uses local timezone.
         """
         ...
-    @overload
     @classmethod
-    def now(cls, tz: _TzInfo) -> datetime[_TzInfo]:
-        """
-        Returns new datetime object representing current time local to tz.
-
-          tz
-            Timezone object.
-
-        If no tz is specified, uses local timezone.
-        """
-        ...
-
-    @classmethod
-    def today(cls) -> datetime[None]:
-        """Current date or datetime:  same as self.__class__.fromtimestamp(time.time())."""
-        ...
-    @classmethod
-    @deprecated("Use timezone-aware objects to represent datetimes in UTC; e.g. by calling .now(datetime.UTC)")
-    def utcnow(cls) -> datetime[None]:
+    @deprecated("Use timezone-aware objects to represent datetimes in UTC; e.g. by calling .now(datetime.timezone.utc)")
+    def utcnow(cls) -> Self:
         """Return a new datetime representing UTC day and time."""
         ...
-
-    @overload
     @classmethod
-    def combine(cls, date: _Date, time: _Time) -> datetime[_TzInfo] | datetime[None]:
+    def combine(cls, date: _Date, time: _Time, tzinfo: _TzInfo | None = ...) -> Self:
         """date, time -> datetime with same date and time fields"""
         ...
-    @overload
-    @classmethod
-    def combine(cls, date: _Date, time: _Time, tzinfo: None) -> datetime[None]:
-        """date, time -> datetime with same date and time fields"""
-        ...
-    @overload
-    @classmethod
-    def combine(cls, date: _Date, time: _Time, tzinfo: _TzInfo) -> datetime[_TzInfo]:
-        """date, time -> datetime with same date and time fields"""
-        ...
+    if sys.version_info >= (3, 15):
+        @classmethod
+        def fromisoformat(cls, string: str, /) -> Self: ...
 
     def timestamp(self) -> float:
         """Return POSIX timestamp as float."""
@@ -630,7 +541,6 @@ class datetime(date, Generic[_TzInfoT]):
             fold: int = ...,
         ) -> Self: ...
 
-    @overload
     def replace(
         self,
         year: SupportsIndex = ...,
@@ -640,77 +550,13 @@ class datetime(date, Generic[_TzInfoT]):
         minute: SupportsIndex = ...,
         second: SupportsIndex = ...,
         microsecond: SupportsIndex = ...,
+        tzinfo: _TzInfo | None = ...,
         *,
         fold: int = ...,
     ) -> Self:
         """Return datetime with new specified fields."""
         ...
-    @overload
-    def replace(
-        self,
-        year: SupportsIndex,
-        month: SupportsIndex,
-        day: SupportsIndex,
-        hour: SupportsIndex,
-        minute: SupportsIndex,
-        second: SupportsIndex,
-        microsecond: SupportsIndex,
-        tzinfo: _TzInfo,
-        *,
-        fold: int = ...,
-    ) -> datetime[_TzInfo]:
-        """Return datetime with new specified fields."""
-        ...
-    @overload
-    def replace(
-        self,
-        year: SupportsIndex = ...,
-        month: SupportsIndex = ...,
-        day: SupportsIndex = ...,
-        hour: SupportsIndex = ...,
-        minute: SupportsIndex = ...,
-        second: SupportsIndex = ...,
-        microsecond: SupportsIndex = ...,
-        *,
-        tzinfo: _TzInfo,
-        fold: int = ...,
-    ) -> datetime[_TzInfo]:
-        """Return datetime with new specified fields."""
-        ...
-    @overload
-    def replace(
-        self,
-        year: SupportsIndex,
-        month: SupportsIndex,
-        day: SupportsIndex,
-        hour: SupportsIndex,
-        minute: SupportsIndex,
-        second: SupportsIndex,
-        microsecond: SupportsIndex,
-        tzinfo: None,
-        *,
-        fold: int = ...,
-    ) -> datetime[None]:
-        """Return datetime with new specified fields."""
-        ...
-    @overload
-    def replace(
-        self,
-        year: SupportsIndex = ...,
-        month: SupportsIndex = ...,
-        day: SupportsIndex = ...,
-        hour: SupportsIndex = ...,
-        minute: SupportsIndex = ...,
-        second: SupportsIndex = ...,
-        microsecond: SupportsIndex = ...,
-        *,
-        tzinfo: None,
-        fold: int = ...,
-    ) -> datetime[None]:
-        """Return datetime with new specified fields."""
-        ...
-
-    def astimezone(self, tz: _TzInfo | None = None) -> datetime[_TzInfo]:
+    def astimezone(self, tz: _TzInfo | None = None) -> Self:
         """tz -> convert to local time in new timezone tz"""
         ...
     def isoformat(
@@ -743,53 +589,18 @@ class datetime(date, Generic[_TzInfoT]):
     def dst(self) -> timedelta | None:
         """Return self.tzinfo.dst(self)."""
         ...
-
-    # These operators narrow the operand types accepted by date. A Never fallback
-    # for mixed awareness would make the result ambiguous for datetime[Any].
-    @overload  # type: ignore[override]
-    def __le__(
-        self: datetime[_TzInfo] | datetime[_TzInfo | None], value: datetime[_TzInfo] | datetime[_TzInfo | None], /
-    ) -> bool:
+    def __le__(self, value: datetime, /) -> bool:
         """Return self<=value."""
         ...
-    @overload
-    def __le__(self: datetime[None] | datetime[_TzInfo | None], value: datetime[None] | datetime[_TzInfo | None], /) -> bool:
-        """Return self<=value."""
-        ...
-
-    @overload  # type: ignore[override]
-    def __lt__(
-        self: datetime[_TzInfo] | datetime[_TzInfo | None], value: datetime[_TzInfo] | datetime[_TzInfo | None], /
-    ) -> bool:
+    def __lt__(self, value: datetime, /) -> bool:
         """Return self<value."""
         ...
-    @overload
-    def __lt__(self: datetime[None] | datetime[_TzInfo | None], value: datetime[None] | datetime[_TzInfo | None], /) -> bool:
-        """Return self<value."""
-        ...
-
-    @overload  # type: ignore[override]
-    def __ge__(
-        self: datetime[_TzInfo] | datetime[_TzInfo | None], value: datetime[_TzInfo] | datetime[_TzInfo | None], /
-    ) -> bool:
+    def __ge__(self, value: datetime, /) -> bool:
         """Return self>=value."""
         ...
-    @overload
-    def __ge__(self: datetime[None] | datetime[_TzInfo | None], value: datetime[None] | datetime[_TzInfo | None], /) -> bool:
-        """Return self>=value."""
-        ...
-
-    @overload  # type: ignore[override]
-    def __gt__(
-        self: datetime[_TzInfo] | datetime[_TzInfo | None], value: datetime[_TzInfo] | datetime[_TzInfo | None], /
-    ) -> bool:
+    def __gt__(self, value: datetime, /) -> bool:
         """Return self>value."""
         ...
-    @overload
-    def __gt__(self: datetime[None] | datetime[_TzInfo | None], value: datetime[None] | datetime[_TzInfo | None], /) -> bool:
-        """Return self>value."""
-        ...
-
     def __eq__(self, value: object, /) -> bool:
         """Return self==value."""
         ...
@@ -798,15 +609,7 @@ class datetime(date, Generic[_TzInfoT]):
         ...
 
     @overload  # type: ignore[override]
-    def __sub__(
-        self: datetime[_TzInfo] | datetime[_TzInfo | None], value: datetime[_TzInfo] | datetime[_TzInfo | None], /
-    ) -> timedelta:
-        """Return self-value."""
-        ...
-    @overload
-    def __sub__(
-        self: datetime[None] | datetime[_TzInfo | None], value: datetime[None] | datetime[_TzInfo | None], /
-    ) -> timedelta:
+    def __sub__(self, value: Self, /) -> timedelta:
         """Return self-value."""
         ...
     @overload
