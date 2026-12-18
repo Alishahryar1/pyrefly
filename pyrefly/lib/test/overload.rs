@@ -4621,6 +4621,68 @@ def repro(p: HasCall):
 );
 
 testcase!(
+    bug = "The diagnostic does not explain how an extra key can bind `asdf`",
+    test_overload_unpack_kwargs_can_bind_named_parameter,
+    r#"
+from typing import TypedDict, Unpack, overload
+
+class Foo(TypedDict, total=False):
+    a: int
+
+@overload
+def foo(asdf: int, **kwargs: Unpack[Foo]) -> None: ...
+@overload
+# E: does not accept all arguments
+# !E: `Foo` is an open TypedDict
+def foo(**kwargs: Unpack[Foo]) -> None: ...
+def foo(asdf: int = 1, **kwargs: Unpack[Foo]) -> None: ...
+
+class ClosedFoo(TypedDict, total=False, closed=True):
+    a: int
+
+@overload
+def closed(asdf: int, **kwargs: Unpack[ClosedFoo]) -> None: ...
+@overload
+def closed(**kwargs: Unpack[ClosedFoo]) -> None: ...
+def closed(asdf: int = 1, **kwargs: Unpack[ClosedFoo]) -> None: ...
+
+@overload
+def positional(asdf: int, /, **kwargs: Unpack[Foo]) -> None: ...
+@overload
+def positional(**kwargs: Unpack[Foo]) -> None: ...
+def positional(asdf: int = 1, /, **kwargs: Unpack[Foo]) -> None: ...
+    "#,
+);
+
+testcase!(
+    bug = "The diagnostic omits the extra key binding and nested protocol error",
+    test_extra_items_parameter_binding_with_nested_protocol_mismatch,
+    r#"
+from typing import Protocol, TypedDict, Unpack, cast, overload
+
+class Payload(Protocol):
+    def parse(self) -> int: ...
+
+class Expected(Protocol):
+    def payload(self) -> Payload: ...
+
+class Value:
+    def payload(self) -> object: ...
+
+class Kwargs(TypedDict, extra_items=Value):
+    pass
+
+@overload
+def nested(*, token: Expected, **kwargs: Unpack[Kwargs]) -> None: ...
+@overload
+# E: does not accept all arguments
+# !E: requires attribute `parse`
+def nested(**kwargs: Unpack[Kwargs]) -> None: ...
+def nested(*, token: Expected = cast(Expected, None), **kwargs: Unpack[Kwargs]) -> None: ...
+    "#,
+);
+
+testcase!(
     test_overload_unpack_kwargs_with_explicit_impl_params,
     r#"
 from typing import Literal, Protocol, Required, TypedDict, TypeVar, Unpack, overload
