@@ -813,7 +813,7 @@ fn test_one_shot_transaction_rejects_export_changes() {
 }
 
 /// The `(module, step)` rows of `timings`' report for the modules in `modules`.
-fn timing_rows(timings: ModuleTimings, modules: &[&str]) -> Vec<(String, String)> {
+fn timing_rows(timings: &ModuleTimings, modules: &[&str]) -> Vec<(String, String)> {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("timings.csv");
     timings.report(&path).unwrap();
@@ -850,9 +850,10 @@ fn report_timings_rows(main: &str, foo: &str) -> Vec<(String, String)> {
     let state = State::new(env.config_finder(), TEST_THREAD_COUNT);
     let mut transaction = state.new_one_shot_transaction(Require::Exports);
     transaction.set_memory(env.get_memory());
-    transaction.set_module_timings(Some(ModuleTimings::default()));
+    let timings = Arc::new(ModuleTimings::new(false));
+    transaction.set_module_timings(Some(timings.dupe()));
     transaction.run(&[memory_handle(&env, "main")], Require::Errors, None);
-    timing_rows(transaction.take_module_timings().unwrap(), &["main", "foo"])
+    timing_rows(&timings, &["main", "foo"])
 }
 
 fn rows(rows: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -913,12 +914,10 @@ fn test_report_timings_of_exports_forced_later() {
     state.commit_transaction(transaction, None);
 
     let mut transaction = state.new_transaction(Require::Exports, None);
-    transaction.set_module_timings(Some(ModuleTimings::default()));
+    let timings = Arc::new(ModuleTimings::new(false));
+    transaction.set_module_timings(Some(timings.dupe()));
     transaction.run(&[memory_handle(&env, "star")], Require::Errors, None);
-    assert_eq!(
-        timing_rows(transaction.take_module_timings().unwrap(), &["foo"]),
-        rows(&[("foo", "Exports")])
-    );
+    assert_eq!(timing_rows(&timings, &["foo"]), rows(&[("foo", "Exports")]));
 }
 
 #[test]

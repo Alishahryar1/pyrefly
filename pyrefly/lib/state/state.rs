@@ -1231,7 +1231,7 @@ pub struct Transaction<'a> {
     demand_collector: Option<DemandCollector>,
     /// The time of each step of each module, when set via [`Transaction::set_module_timings`]
     /// before `run`.
-    module_timings: Option<ModuleTimings>,
+    module_timings: Option<Arc<ModuleTimings>>,
 }
 
 impl<'a> Transaction<'a> {
@@ -1280,12 +1280,8 @@ impl<'a> Transaction<'a> {
     }
 
     /// Record the time of each step of each module from now on; see [`ModuleTimings`].
-    pub(crate) fn set_module_timings(&mut self, timings: Option<ModuleTimings>) {
+    pub(crate) fn set_module_timings(&mut self, timings: Option<Arc<ModuleTimings>>) {
         self.module_timings = timings;
-    }
-
-    pub(crate) fn take_module_timings(&mut self) -> Option<ModuleTimings> {
-        self.module_timings.take()
     }
 
     /// Take the demand-tree roots collected during this run. Returns an
@@ -2151,6 +2147,11 @@ impl<'a> Transaction<'a> {
     fn demand(&self, module_data: &ArcId<ModuleDataMut>, step: Step) {
         // Cleaning and waiting for other threads belong to no step.
         let _excluded = self.module_timings.as_ref().map(|t| t.exclude());
+        let waiting = || {
+            self.module_timings
+                .as_ref()
+                .map(|t| t.wait(&module_data.handle, step))
+        };
         let mut computed = false;
 
         // Clean the module if it hasn't been cleaned in this epoch.
@@ -2159,7 +2160,7 @@ impl<'a> Transaction<'a> {
         // We check the epoch optimistically before calling try_start_clean
         // to avoid taking the computing mutex.
         if !module_data.state.is_checked(self.data.now)
-            && let Some(guard) = module_data.state.try_start_clean(self.data.now)
+            && let Some(guard) = module_data.state.try_start_clean(self.data.now, waiting)
         {
             let clean_start = Timer::start();
             self.clean(module_data, guard);
@@ -2179,7 +2180,7 @@ impl<'a> Transaction<'a> {
 
             // Try to acquire exclusive compute access for the next step.
             let wait_start = Timer::start();
-            let result = module_data.state.try_start_compute(step);
+            let result = module_data.state.try_start_compute(step, waiting);
             let wait_ns = wait_start.elapsed().as_nanos() as u64;
             if wait_ns > 1000 {
                 self.timing
@@ -2869,6 +2870,8 @@ impl<'a> Transaction<'a> {
         custom_thread_pool: Option<&ThreadPool>,
     ) -> Result<(), Cancelled> {
         let run_start = Timer::start();
+        let module_timings = self.module_timings.dupe();
+        let queue_modules = module_timings.as_deref().map(|t| t.phase("Queue modules"));
 
         self.data.now.next();
 
@@ -2887,6 +2890,7 @@ impl<'a> Transaction<'a> {
         for m in &queued {
             self.data.todo.push_fifo(Step::first(), m.dupe());
         }
+        drop(queue_modules);
 
         let work_start = Timer::start();
         let cancelled = AtomicBool::new(false);
@@ -2969,11 +2973,14 @@ impl<'a> Transaction<'a> {
         require: Require,
         custom_thread_pool: Option<&ThreadPool>,
     ) -> Result<(), Cancelled> {
+        let module_timings = self.module_timings.dupe();
+        let _check = module_timings.as_deref().map(|t| t.phase("Check"));
         self.run_epochs(handles, require, custom_thread_pool)?;
         // Import cycles depend only on import statements, which the epochs do not track as
         // dependencies: an edit can add or remove a cycle without changing any export. So the
         // analysis is repeated over the whole transaction after every completed run. A cancelled
         // analysis keeps the previous one, like any other result of a cancelled run.
+        let _import_cycles = module_timings.as_deref().map(|t| t.phase("Import cycles"));
         let import_cycles = self
             .data
             .import_cycles
@@ -2992,7 +2999,10 @@ impl<'a> Transaction<'a> {
         // Compute stdlib once before the epoch loop. Stdlib is deterministic for a
         // given SysInfo and does not depend on user code, so it only needs to run once.
         let stdlib_start = Timer::start();
+        let module_timings = self.module_timings.dupe();
+        let stdlib_phase = module_timings.as_deref().map(|t| t.phase("Stdlib"));
         let stdlib_cached = self.compute_stdlib(handles);
+        drop(stdlib_phase);
         let compute_stdlib_time = stdlib_start.elapsed();
         {
             let mut stats = self.stats.lock();
