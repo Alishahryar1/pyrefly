@@ -1362,6 +1362,51 @@ def test(accept_td: P1, kwonly_args: P2, regular_args: P3):
 );
 
 testcase!(
+    bug = "Callable diagnostics omit the reason keyword arguments are incompatible",
+    test_assignability_keyword_failure_details,
+    r#"
+from typing import Protocol, TypedDict, Unpack
+
+class Open(TypedDict, total=False):
+    a: int
+
+class Closed(TypedDict, total=False, closed=True):
+    a: int
+
+class AcceptsOpen(Protocol):
+    def __call__(self, **kwargs: Unpack[Open]) -> None: ...
+
+def accepts_closed(**kwargs: Unpack[Closed]) -> None: ...
+
+class AcceptsKeyword(Protocol):
+    def __call__(self, *, key: int) -> None: ...
+
+class AcceptsOptionalKeyword(Protocol):
+    def __call__(self, *, key: int = 0) -> None: ...
+
+class NoArguments(Protocol):
+    def __call__(self) -> None: ...
+
+class HasPositionalAndKeyword(Protocol):
+    def __call__(self, value: int, /, *, key: int) -> None: ...
+
+class HasPositionalAndOpenKeywords(Protocol):
+    def __call__(self, value: int, /, **kwargs: Unpack[Open]) -> None: ...
+
+def accepts_nothing() -> None: ...
+def requires_keyword(*, key: int) -> None: ...
+def accepts_positional_or_keyword(key: int, **kwargs: Unpack[Open]) -> None: ...
+
+open_to_closed: AcceptsOpen = accepts_closed  # E: is not assignable to `AcceptsOpen` # !E: undeclared keywords
+missing: AcceptsKeyword = accepts_nothing  # E: is not assignable to `AcceptsKeyword` # !E: does not accept keyword
+required: NoArguments = requires_keyword  # E: is not assignable to `NoArguments` # !E: may be omitted
+optional: AcceptsOptionalKeyword = requires_keyword  # E: is not assignable to `AcceptsOptionalKeyword` # !E: may be omitted
+collision: HasPositionalAndKeyword = accepts_positional_or_keyword  # E: is not assignable to `HasPositionalAndKeyword` # !E: already supplied positionally
+extra_collision: HasPositionalAndOpenKeywords = accepts_positional_or_keyword  # E: is not assignable to `HasPositionalAndOpenKeywords` # !E: already supplied positionally
+    "#,
+);
+
+testcase!(
     test_assignability_typed_dict_and_regular_kwargs,
     r#"
 from typing import TypedDict, Unpack, NotRequired, Protocol

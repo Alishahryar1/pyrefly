@@ -4852,6 +4852,27 @@ f(y=y)  # E: (x: int, y: str = ..., ...) -> int [closest match]\n    (x: str, y:
 );
 
 testcase!(
+    bug = "The closest overload diagnostic drops the selected attempt's detail",
+    test_overload_closest_match_keeps_nested_details,
+    r#"
+from enum import StrEnum
+from typing import overload
+
+class T(StrEnum):
+    A = "a"
+
+@overload
+def f(t: T) -> int: ...
+@overload
+def f(t: bytes) -> str: ...
+def f(t: T | bytes) -> int | str:
+    raise NotImplementedError
+
+f("a")  # E: closest match # !E: Did you mean
+    "#,
+);
+
+testcase!(
     test_arg_error_isolation,
     r#"
 from typing import Callable, Literal, assert_type, overload
