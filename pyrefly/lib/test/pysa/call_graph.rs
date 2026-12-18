@@ -3369,6 +3369,48 @@ def foo():
 );
 
 call_graph_testcase!(
+    test_nested_comparison_operator_with_parenthesized_operand,
+    TEST_MODULE_NAME,
+    r#"
+def foo(a: bool, b: bool, c: bool) -> bool:
+    return a != (b != (c))
+
+def bar(a: bool, b: bool, c: bool) -> bool:
+    return a != (b and (c))
+"#,
+    &|context: &ModuleContext| {
+        let call_targets = vec![
+            create_call_target("builtins.int.__ne__", TargetType::Overrides)
+                .with_implicit_receiver(ImplicitReceiver::TrueWithObjectReceiver)
+                .with_receiver_class_for_test("builtins.bool", context)
+                .with_return_type(ScalarTypeProperties::bool()),
+        ];
+        vec![
+            (
+                "test.foo",
+                vec![
+                    (
+                        "3:12-3:25|artificial-call|comparison",
+                        regular_call_callees(call_targets.clone()),
+                    ),
+                    (
+                        "3:18-3:25|artificial-call|comparison",
+                        regular_call_callees(call_targets.clone()),
+                    ),
+                ],
+            ),
+            (
+                "test.bar",
+                vec![(
+                    "6:12-6:26|artificial-call|comparison",
+                    regular_call_callees(call_targets),
+                )],
+            ),
+        ]
+    }
+);
+
+call_graph_testcase!(
     test_chained_comparison_operators,
     TEST_MODULE_NAME,
     r#"

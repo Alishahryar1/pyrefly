@@ -1542,21 +1542,24 @@ impl ResolveCallResult {
     }
 }
 
-fn iterator_location_range_for_pysa(iterator: &Expr) -> TextRange {
-    let range = iterator.range();
-    // CPython excludes parentheses around the final operand from boolean expression ranges.
-    match iterator {
-        Expr::BoolOp(boolean_operator) => TextRange::new(
-            range.start(),
-            boolean_operator
-                .values
-                .last()
-                .expect("Boolean operators have at least two operands")
-                .range()
-                .end(),
-        ),
-        _ => range,
-    }
+fn expression_location_range_for_pysa(expression: &Expr) -> TextRange {
+    // Pysa's parser uses the final operand's end for comparisons and boolean operators,
+    // excluding any parentheses around that operand.
+    let last_operand = match expression {
+        Expr::Compare(compare) => compare
+            .comparators()
+            .last()
+            .expect("Comparisons have at least one comparator"),
+        Expr::BoolOp(boolean_operator) => boolean_operator
+            .values
+            .last()
+            .expect("Boolean operators have at least two operands"),
+        _ => return expression.range(),
+    };
+    TextRange::new(
+        expression.range().start(),
+        expression_location_range_for_pysa(last_operand).end(),
+    )
 }
 
 impl<'a> CallGraphVisitor<'a> {
@@ -3294,16 +3297,14 @@ impl<'a> CallGraphVisitor<'a> {
                 "resolve_expression_for_exprcompare",
                 /* exclude_object_methods */ false,
             );
+            let right_range = expression_location_range_for_pysa(right_comparator);
             let expression_identifier = ExpressionIdentifier::ArtificialCall(Origin {
                 kind: OriginKind::ComparisonOperator,
-                location: self.pysa_location(TextRange::new(
-                    last_lhs_start,
-                    right_comparator.range().end(),
-                )),
+                location: self.pysa_location(TextRange::new(last_lhs_start, right_range.end())),
             });
             self.add_callees(expression_identifier, ExpressionCallees::Call(callees));
 
-            last_lhs_start = right_comparator.range().start();
+            last_lhs_start = right_range.start();
         }
     }
 
@@ -3363,7 +3364,7 @@ impl<'a> CallGraphVisitor<'a> {
     fn resolve_and_register_comprehension(&mut self, generators: &[Comprehension]) {
         for generator in generators.iter() {
             let iter_range = generator.iter.range();
-            let location_range = iterator_location_range_for_pysa(&generator.iter);
+            let location_range = expression_location_range_for_pysa(&generator.iter);
             let iter_identifier = ExpressionIdentifier::ArtificialCall(Origin {
                 kind: OriginKind::GeneratorIter,
                 location: self.pysa_location(location_range),
@@ -4134,7 +4135,7 @@ impl<'a> CallGraphVisitor<'a> {
 
     fn resolve_and_register_for_statement(&mut self, stmt_for: &StmtFor) {
         let iter_range = stmt_for.iter.range();
-        let location_range = iterator_location_range_for_pysa(&stmt_for.iter);
+        let location_range = expression_location_range_for_pysa(&stmt_for.iter);
         let iter_identifier = ExpressionIdentifier::ArtificialCall(Origin {
             kind: OriginKind::ForIter,
             location: self.pysa_location(location_range),
