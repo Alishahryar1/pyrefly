@@ -15,6 +15,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 
+env:
+  # After the partial rerun window, use Re-run all jobs to regenerate the artifacts.
+  PRIMER_ARTIFACT_RETENTION_DAYS: '7'
+
 jobs:
   build_pyrefly:
     name: Build pyrefly (${{ matrix.variant }})
@@ -62,7 +66,7 @@ jobs:
         with:
           name: pyrefly_binaries_${{ matrix.variant }}
           path: pyrefly_binaries_${{ matrix.variant }}.tar.gz
-          retention-days: 1
+          retention-days: ${{ env.PRIMER_ARTIFACT_RETENTION_DAYS }}
 
   mypy_primer:
     name: Run mypy_primer
@@ -139,14 +143,14 @@ jobs:
           path: |
             diff_${{ matrix.shard-index }}.txt
             pr_number.txt
-          retention-days: 1
+          retention-days: ${{ env.PRIMER_ARTIFACT_RETENTION_DAYS }}
       - name: Upload mypy_primer diff
         uses: actions/upload-artifact@v6
         if: ${{ matrix.shard-index != 0 }}
         with:
           name: mypy_primer_diffs-${{ matrix.shard-index }}
           path: diff_${{ matrix.shard-index }}.txt
-          retention-days: 1
+          retention-days: ${{ env.PRIMER_ARTIFACT_RETENTION_DAYS }}
 
   join_artifacts:
     name: Join artifacts
