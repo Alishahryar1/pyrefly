@@ -23,6 +23,7 @@ use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
 
 use crate::binding::bindings::Bindings;
+use crate::binding::use_def::UseDefWalk;
 use crate::state::ide::IntermediateDefinition;
 use crate::state::ide::key_to_intermediate_definition;
 use crate::state::lsp::LocalRefactorCodeAction;
@@ -119,7 +120,7 @@ fn collect_star_imported_names(
     star_range: TextRange,
 ) -> Vec<String> {
     struct NameCollector<'a> {
-        bindings: &'a Bindings,
+        walk: UseDefWalk<'a>,
         module_name: ModuleName,
         star_range: TextRange,
         names: BTreeSet<String>,
@@ -129,8 +130,11 @@ fn collect_star_imported_names(
         fn visit_expr(&mut self, expr: &'a Expr) {
             if let Expr::Name(name) = expr
                 && matches!(name.ctx, ExprContext::Load | ExprContext::Del)
-                && let Some(target) = self.bindings.read_target(ShortIdentifier::expr_name(name))
-                && let Some(intermediate) = key_to_intermediate_definition(self.bindings, target)
+                && let Some(target) = self
+                    .walk
+                    .bindings()
+                    .read_target(ShortIdentifier::expr_name(name))
+                && let Some(intermediate) = key_to_intermediate_definition(&mut self.walk, target)
                 && let IntermediateDefinition::NamedImport(
                     import_range,
                     import_module,
@@ -147,7 +151,7 @@ fn collect_star_imported_names(
     }
 
     let mut collector = NameCollector {
-        bindings,
+        walk: bindings.use_def(),
         module_name,
         star_range,
         names: BTreeSet::new(),

@@ -102,6 +102,7 @@ use crate::binding::binding::KeyExport;
 use crate::binding::bindings::Bindings;
 use crate::binding::metadata::BindingsMetadata;
 use crate::binding::scope::is_constant_name;
+use crate::binding::use_def::UseDefWalk;
 use crate::error::error::ErrorQuickFix;
 use crate::error::suppress::detect_line_ending;
 use crate::export::doc_ranges::class_doc_ranges;
@@ -2489,7 +2490,8 @@ impl<'a> Transaction<'a> {
         preference: FindPreference,
     ) -> Option<(Handle, Export)> {
         self.ad_hoc_solve(handle, "key_to_export", |solver| {
-            self.key_to_export_with_solver(&solver, handle, idx, preference)
+            let mut walk = solver.bindings().use_def();
+            self.key_to_export_with_solver(&solver, &mut walk, handle, idx, preference)
         })
         .flatten()
     }
@@ -2620,18 +2622,20 @@ impl<'a> Transaction<'a> {
         })
     }
 
-    /// Like `key_to_export`, with a solver for `handle` that the caller creates. A caller that
-    /// looks up many keys, such as semantic tokens, shares one solver between them.
+    /// Like `key_to_export`, with a solver for `handle` and a walk over its bindings that the caller
+    /// creates. A caller that looks up many keys, such as semantic tokens, shares one solver and one
+    /// walk between them.
     pub(crate) fn key_to_export_with_solver(
         &self,
         solver: &AnswersSolver<TransactionHandle<'_>>,
+        walk: &mut UseDefWalk<'_>,
         handle: &Handle,
         idx: Idx<Key>,
         preference: FindPreference,
     ) -> Option<(Handle, Export)> {
         let answers = solver.current();
         let bindings = answers.bindings();
-        let def_key = find_definition_key_from(bindings, idx)?;
+        let def_key = find_definition_key_from(walk, idx)?;
         let intermediate_definition = create_intermediate_definition_from(bindings, def_key)?;
         let (definition_handle, mut export) =
             self.resolve_intermediate_definition(handle, intermediate_definition, preference)?;

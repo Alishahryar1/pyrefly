@@ -665,6 +665,7 @@ impl Transaction<'_> {
             let type_env = self.type_env(handle);
             let bindings = answers.bindings();
             let matcher = SkimMatcherV2::default();
+            let mut walk = bindings.use_def();
             for idx in bindings.available_definitions(position) {
                 let key = bindings.idx_to_key(idx);
                 let binding = bindings.get(idx);
@@ -682,8 +683,13 @@ impl Transaction<'_> {
                     continue;
                 }
                 let ty = answers.get_type_at(idx);
-                let export_info =
-                    self.key_to_export_with_solver(&solver, handle, idx, FindPreference::default());
+                let export_info = self.key_to_export_with_solver(
+                    &solver,
+                    &mut walk,
+                    handle,
+                    idx,
+                    FindPreference::default(),
+                );
 
                 let kind = if let Some((_, ref export)) = export_info {
                     export

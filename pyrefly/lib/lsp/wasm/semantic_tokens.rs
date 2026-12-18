@@ -5,6 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::cell::RefCell;
+
 use itertools::Itertools;
 use lsp_types::SemanticToken;
 use lsp_types::SemanticTokenModifiers;
@@ -246,9 +248,11 @@ impl Transaction<'_> {
         let ast = parsed.module();
         let legends = SemanticTokensLegends::new();
         let disabled_ranges = disabled_ranges_for_module(ast.as_ref(), *handle.sys_info());
-        // All queries share one solver, because creating a solver costs more than most queries.
-        // A module without answers has no solver, so it gets no tokens.
+        // All queries share one solver, because creating a solver costs more than most queries,
+        // and one walk over the bindings, whose records of long chains they share. A module
+        // without answers has no solver, so it gets no tokens.
         self.ad_hoc_solve(handle, "semantic_tokens", |solver| {
+            let walk = RefCell::new(solver.bindings().use_def());
             let is_forward_ref = |range| solver.bindings().is_forward_ref(range);
             let is_redefinition =
                 |name: &Name, range| solver.bindings().is_redefinition(name, range);
@@ -338,9 +342,14 @@ impl Transaction<'_> {
                         NameRef::Key(key) => bindings.key_to_idx_hashed_opt(Hashed::new(key))?,
                         NameRef::Read(read) => bindings.read_target(*read)?,
                     };
-                    let (def_module, symbol_kind) = if let Some((def_handle, export)) =
-                        self.key_to_export_with_solver(&solver, handle, idx, find_preference)
-                    {
+                    let (def_module, symbol_kind) = if let Some((def_handle, export)) = self
+                        .key_to_export_with_solver(
+                            &solver,
+                            &mut walk.borrow_mut(),
+                            handle,
+                            idx,
+                            find_preference,
+                        ) {
                         // An assignment to an implicit module global, like `__package__ = ...`,
                         // is still the global that the runtime provides.
                         let def_module = match name {
@@ -356,7 +365,7 @@ impl Transaction<'_> {
                         };
                         (def_module, export.symbol_kind?)
                     } else if matches!(
-                        find_definition_key_from(bindings, idx),
+                        find_definition_key_from(&mut walk.borrow_mut(), idx),
                         Some(Key::ImplicitGlobal(_))
                     ) {
                         // An implicit module global, such as `__name__`, has no definition. It is

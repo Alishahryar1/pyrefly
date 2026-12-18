@@ -103,18 +103,18 @@ enum ChainEnd {
     End(Idx<Key>),
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "The use-def queries have no consumer outside their tests yet."
-    )
-)]
 impl Bindings {
     /// Whether the name read at `read` is set there, for a read whose usage checks initialization:
     /// the answer the binder gave when it bound the read, which typing uses (for `Deferred`, the
     /// read's `KeyExpect::UninitializedCheck` holds the paths the solver decides). A read in a
     /// runtime-evaluated annotation is not covered, although typing may report it as unbound.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Whether a read's name is set has no consumer outside its tests yet."
+        )
+    )]
     pub(crate) fn initialization(&self, read: ShortIdentifier) -> Option<InitializationStatus> {
         Some(match self.read(read)?.initialization {
             ReadInitialization::NotChecked => return None,
@@ -200,8 +200,10 @@ impl Bindings {
             {
                 Step::Next(definition)
             }
-            // A definition, or the value computed in place of one for a name with no
-            // definition, ends the walk. The other bindings here are never the value of a name.
+            // Any other binding ends the walk. Where the walk starts at the value of a name, that
+            // is a definition, or the value computed in place of one for a name with no definition
+            // (see `UseDefWalk::reaching_definitions`): the other bindings here are never the value
+            // of a name.
             Binding::Forward(_)
             | Binding::PromoteForward(_)
             | Binding::ForwardToFirstUse(_)
@@ -255,23 +257,7 @@ impl Bindings {
             | Binding::SuppressedException(..)
             | Binding::BranchTest(..)
             | Binding::BranchEnd(..)
-            | Binding::FunctoolsWrapperMutation(..) => {
-                debug_assert!(
-                    matches!(
-                        key,
-                        Key::Definition(_)
-                            | Key::Import(_)
-                            | Key::ModuleAlias(_)
-                            | Key::OverlayImport(_)
-                            | Key::ImplicitGlobal(_)
-                            | Key::Delete(_)
-                            | Key::MutableCapture(_)
-                            | Key::ComputedRead(_)
-                    ),
-                    "the walk ends only at a definition or at the value computed in place of one, not at {key:?}"
-                );
-                Step::End
-            }
+            | Binding::FunctoolsWrapperMutation(..) => Step::End,
         }
     }
 
@@ -362,7 +348,12 @@ pub(crate) struct UseDefWalk<'a> {
     chain_ends: SmallMap<Idx<Key>, ChainEnd>,
 }
 
-impl UseDefWalk<'_> {
+impl<'a> UseDefWalk<'a> {
+    /// The bindings that the walk walks over.
+    pub(crate) fn bindings(&self) -> &'a Bindings {
+        self.bindings
+    }
+
     /// The definitions that reach the name read `read`, in source order, or `None` if `read` is
     /// not a name read of this module.
     ///
@@ -390,10 +381,26 @@ impl UseDefWalk<'_> {
     /// The walk follows every branch of a phi and every gated value without consulting whether the
     /// path reaches the merge, which only the solver's answers for termination keys decide.
     pub(crate) fn reaching_definitions(&mut self, read: ShortIdentifier) -> Option<&[Idx<Key>]> {
-        let start = self.bindings.read(read)?.target;
+        let bindings = self.bindings;
+        let start = bindings.read(read)?.target;
         let mut definitions = mem::take(&mut self.definitions);
         definitions.clear();
         let _ = self.walk(start, |idx| {
+            debug_assert!(
+                matches!(
+                    bindings.idx_to_key(idx),
+                    Key::Definition(_)
+                        | Key::Import(_)
+                        | Key::ModuleAlias(_)
+                        | Key::OverlayImport(_)
+                        | Key::ImplicitGlobal(_)
+                        | Key::Delete(_)
+                        | Key::MutableCapture(_)
+                        | Key::ComputedRead(_)
+                ),
+                "the walk from a read ends only at a definition or at the value computed in place of one, not at {:?}",
+                bindings.idx_to_key(idx)
+            );
             definitions.push(idx);
             ControlFlow::Continue(())
         });

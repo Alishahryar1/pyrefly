@@ -1124,3 +1124,20 @@ fn test_recorded_chains_stay_linear() {
         );
     });
 }
+
+// A deletion of an item of a name changes no value of the name, so the reads after it see the
+// value before it.
+#[test]
+fn test_item_deletion() {
+    assert_use_def(
+        r#"
+xs = [1]
+del xs[0]
+print(xs)
+"#,
+        r#"
+3:5 xs: 2:1
+4:7 xs: 2:1
+"#,
+    );
+}
