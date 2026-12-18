@@ -4954,10 +4954,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// #3728: flag `@abstractmethod` on a method of a class that is not abstract
-    /// (not an ABC, no `ABCMeta` metaclass, not a `Protocol` or `NewType`). Such a class is
-    /// directly instantiable yet carries an unimplemented method. This runs as a
-    /// class-level diagnostic (alongside the override checks), so it forces no
-    /// field resolution for importers of the class and stays lazy.
+    /// (not an ABC, no `ABCMeta` metaclass, not a `Protocol` or `NewType`). Stubs
+    /// can omit the runtime metaclass, so defer to the abstract-member check
+    /// if it already treats the method as abstract. This runs as a class-level
+    /// diagnostic without forcing field resolution for importers.
     fn check_invalid_abstract_methods(
         &self,
         cls: &Class,
@@ -4977,6 +4977,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // ones) and gives the definition range to report at.
             if field.is_abstract()
                 && let Some(range) = cls_fields.field_decl_range(name)
+                && !self
+                    .get_abstract_members_for_class(cls)
+                    .unimplemented_abstract_methods()
+                    .contains(name)
             {
                 self.error(
                     errors,

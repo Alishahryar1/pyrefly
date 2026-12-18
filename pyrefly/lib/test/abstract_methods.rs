@@ -928,7 +928,6 @@ class Foo:
 );
 
 testcase!(
-    bug = "An abstract method on a Sequence subclass triggers invalid-abstract-method (#6046)",
     test_invalid_abstract_method_sequence_subclass,
     TestEnv::new().enable_invalid_abstract_method_error(),
     r#"
@@ -937,7 +936,7 @@ from collections.abc import Sequence
 
 class Child(Sequence[int]):
     @abstractmethod
-    def f(self) -> None: ...  # E: `Child.f` is decorated with `@abstractmethod` but `Child` is not an abstract class
+    def f(self) -> None: ...
 
 Child()  # E: Cannot instantiate `Child` because the following members are abstract: `__len__`, `__getitem__`, `f`
 "#,
