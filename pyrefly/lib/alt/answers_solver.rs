@@ -299,6 +299,42 @@ impl AnswerScope {
         })
     }
 
+    /// Whether the scope retains nothing, as a new scope does.
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self {
+            generations,
+            generation_indices,
+            module_providers,
+            module_provider_indices,
+            temporary_answers,
+        } = self;
+        generations.len() == 0
+            && generation_indices.borrow().is_empty()
+            && module_providers.len() == 0
+            && module_provider_indices.borrow().is_empty()
+            && temporary_answers.len() == 0
+    }
+
+    /// Drop everything the scope retains, so that it serves the next calculation as a new scope
+    /// would. A scope that retains nothing is left alone, without zeroing its inline storage.
+    pub(crate) fn clear(&mut self) {
+        if self.is_empty() {
+            return;
+        }
+        let Self {
+            generations,
+            generation_indices,
+            module_providers,
+            module_provider_indices,
+            temporary_answers,
+        } = self;
+        *generations = AppendOnlyVec::new();
+        generation_indices.get_mut().clear();
+        *module_providers = AppendOnlyVec::new();
+        module_provider_indices.get_mut().clear();
+        *temporary_answers = AppendOnlyVec::new();
+    }
+
     fn retain_answer<'answer>(&'answer self, answer: GenerationAnswer<'_>) -> &'answer AnyAnswer {
         let generation_id = Rc::as_ptr(answer.generation) as usize;
         let generation_index = match self.generation_indices.borrow_mut().entry(generation_id) {
@@ -5899,5 +5935,39 @@ mod scc_tests {
             BTreeSet::from([own, imported[0].dupe(), imported[1].dupe()]).len(),
             3,
         );
+    }
+}
+
+#[cfg(test)]
+mod answer_scope_tests {
+    use super::*;
+    use crate::test::util::mk_state;
+
+    #[test]
+    fn test_clear_drops_everything_the_scope_retains() {
+        let (handle, state) = mk_state("x = 1");
+        let solutions = Arc::new(state.reader().get_solutions(&handle).unwrap().clone());
+        let answer = || AnswerBox::new(TypeInfo::of_ty(Type::None));
+        let generation = Rc::new(AnswerGeneration::new());
+        let answer_index = generation.answers.push(AnyAnswer::new::<Key>(answer()));
+        let module = ArcId::new(());
+
+        let mut scope = AnswerScope::new();
+        scope.retain_answer(GenerationAnswer {
+            generation: &generation,
+            answer_index,
+        });
+        scope.retain_module(&module, || AnswerProvider::Solutions(solutions));
+        scope.hold_temporary::<Key>(answer());
+        assert!(scope.generations.len() == 1 && scope.generation_indices.borrow().len() == 1);
+        assert!(
+            scope.module_providers.len() == 1 && scope.module_provider_indices.borrow().len() == 1
+        );
+        assert_eq!(scope.temporary_answers.len(), 1);
+
+        scope.clear();
+        assert!(scope.is_empty());
+        // The scope gave up its references to what it retained.
+        assert_eq!(Rc::strong_count(&generation), 1);
     }
 }

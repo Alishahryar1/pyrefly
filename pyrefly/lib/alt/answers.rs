@@ -1813,9 +1813,13 @@ impl Answers {
                 // No point doing anything here.
                 return;
             }
+            // One scope serves every key, cleared between them: a new scope per key costs an
+            // allocation and the zeroing of its inline storage.
+            let mut answer_scope = AnswerScope::new();
             for idx in answers.bindings().keys::<K>() {
-                let answer_scope = AnswerScope::new();
+                debug_assert!(answer_scope.is_empty());
                 answers.for_answer_scope(&answer_scope).get_idx(idx);
+                answer_scope.clear();
             }
         }
         let recurser = &VarRecurser::new();
