@@ -1362,7 +1362,6 @@ def test(accept_td: P1, kwonly_args: P2, regular_args: P3):
 );
 
 testcase!(
-    bug = "Callable diagnostics omit the reason keyword arguments are incompatible",
     test_assignability_keyword_failure_details,
     r#"
 from typing import Protocol, TypedDict, Unpack
@@ -1397,12 +1396,16 @@ def accepts_nothing() -> None: ...
 def requires_keyword(*, key: int) -> None: ...
 def accepts_positional_or_keyword(key: int, **kwargs: Unpack[Open]) -> None: ...
 
-open_to_closed: AcceptsOpen = accepts_closed  # E: is not assignable to `AcceptsOpen` # !E: undeclared keywords
-missing: AcceptsKeyword = accepts_nothing  # E: is not assignable to `AcceptsKeyword` # !E: does not accept keyword
-required: NoArguments = requires_keyword  # E: is not assignable to `NoArguments` # !E: may be omitted
-optional: AcceptsOptionalKeyword = requires_keyword  # E: is not assignable to `AcceptsOptionalKeyword` # !E: may be omitted
-collision: HasPositionalAndKeyword = accepts_positional_or_keyword  # E: is not assignable to `HasPositionalAndKeyword` # !E: already supplied positionally
-extra_collision: HasPositionalAndOpenKeywords = accepts_positional_or_keyword  # E: is not assignable to `HasPositionalAndOpenKeywords` # !E: already supplied positionally
+# E: `Open` is an open TypedDict and may supply undeclared keywords,
+#    but `Closed` is a closed TypedDict and cannot accept them
+open_to_closed: AcceptsOpen = accepts_closed
+missing: AcceptsKeyword = accepts_nothing  # E: The callable does not accept keyword `key`
+required: NoArguments = requires_keyword  # E: Parameter `key` is required, but callers of the expected signature can omit it
+optional: AcceptsOptionalKeyword = requires_keyword  # E: Parameter `key` is required, but callers of the expected signature can omit it
+collision: HasPositionalAndKeyword = accepts_positional_or_keyword  # E: Keyword `key` would bind to a parameter already supplied positionally
+# E: `Open` is an open TypedDict and may supply undeclared keywords.
+#    Keyword `key` would bind to a parameter already supplied positionally
+extra_collision: HasPositionalAndOpenKeywords = accepts_positional_or_keyword
     "#,
 );
 

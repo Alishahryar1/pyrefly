@@ -3546,6 +3546,41 @@ impl ParamsSubsetError {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum AdditionalKeywordSource {
+    OpenTypedDict(Name),
+    TypedDictWithExtraItems(Name),
+    Variadic,
+}
+
+impl AdditionalKeywordSource {
+    fn describe(&self) -> String {
+        match self {
+            Self::OpenTypedDict(name) => {
+                format!("`{name}` is an open TypedDict and may supply undeclared keywords")
+            }
+            Self::TypedDictWithExtraItems(name) => {
+                format!("`{name}` has `extra_items` and may supply undeclared keywords")
+            }
+            Self::Variadic => {
+                "The expected signature allows additional keyword arguments".to_owned()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct KeywordAlreadyPositionalError {
+    pub(crate) keyword: Name,
+    pub(crate) additional_keyword_source: Option<AdditionalKeywordSource>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AdditionalKeywordsError {
+    pub(crate) source: AdditionalKeywordSource,
+    pub(crate) closed_typed_dict: Option<Name>,
+}
+
 /// A keyword from a TypedDict's extra items can bind to a narrower named parameter.
 #[derive(Debug, Clone)]
 pub(crate) struct TypedDictKeywordBindingError {
@@ -3584,9 +3619,14 @@ pub(crate) enum SubsetError {
     TypeOfProtocolNeedsConcreteClass(Name),
     /// A `type` cannot accept special forms like `Callable`
     TypeCannotAcceptSpecialForms(SpecialForm),
-    /// A function without **kwargs is not assignable to a function with Unpack-ed TypedDict **kwargs
-    /// unless the TypedDict is closed.
-    OpenTypedDictKwargs(Name),
+    /// An expected call may pass this name, but the callable has no parameter that accepts it.
+    CallableUnexpectedKeyword(Name),
+    /// The callable requires a keyword that the expected signature lets callers omit.
+    CallableRequiredNamedParameter(Name),
+    /// An expected call can supply a keyword that the callable has already bound positionally.
+    CallableKeywordAlreadyPositional(Box<KeywordAlreadyPositionalError>),
+    /// The expected signature accepts additional keywords that the callable does not.
+    CallableAdditionalKeywords(Box<AdditionalKeywordsError>),
     TypedDictKeywordBinding(Box<TypedDictKeywordBindingError>),
     /// The closed tuple alias comparison could not finish within its work limit.
     TypeAliasComparisonLimit,
@@ -3705,9 +3745,34 @@ impl SubsetError {
                 "`type` cannot accept special form `{}` as an argument",
                 form
             )),
-            SubsetError::OpenTypedDictKwargs(td) => Some(format!(
-                "Callable without `**kwargs` cannot be assigned to callable with `**kwargs: Unpack[{td}]`, because `{td}` is not closed and may have additional unknown keys"
+            SubsetError::CallableUnexpectedKeyword(keyword) => {
+                Some(format!("The callable does not accept keyword `{keyword}`"))
+            }
+            SubsetError::CallableRequiredNamedParameter(name) => Some(format!(
+                "Parameter `{name}` is required, but callers of the expected signature can omit it"
             )),
+            SubsetError::CallableKeywordAlreadyPositional(error) => {
+                let KeywordAlreadyPositionalError {
+                    keyword,
+                    additional_keyword_source,
+                } = *error;
+                let conflict = format!(
+                    "Keyword `{keyword}` would bind to a parameter already supplied positionally"
+                );
+                Some(match additional_keyword_source {
+                    Some(source) => format!("{}. {conflict}", source.describe()),
+                    None => conflict,
+                })
+            }
+            SubsetError::CallableAdditionalKeywords(error) => {
+                let source = error.source.describe();
+                Some(match error.closed_typed_dict {
+                    Some(closed) => format!(
+                        "{source}, but `{closed}` is a closed TypedDict and cannot accept them"
+                    ),
+                    None => format!("{source}, but the callable does not accept them"),
+                })
+            }
             SubsetError::TypedDictKeywordBinding(err) => {
                 let TypedDictKeywordBindingError {
                     typed_dict,
