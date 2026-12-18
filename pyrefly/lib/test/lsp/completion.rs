@@ -2973,6 +2973,29 @@ Completion Results:
     );
 }
 
+// Bug: a call to a generic function offers no keyword arguments.
+// https://github.com/facebook/pyrefly/issues/5657
+#[test]
+fn kwargs_completion_generic_function() {
+    let code = r#"
+def generic[T](x: T | None = None, *, nullable: bool = True) -> T: ...
+generic(
+#       ^
+"#;
+    let report =
+        get_batched_lsp_operations_report_allow_error(&[("main", code)], get_default_test_report());
+    assert_eq!(
+        r#"
+# main.py
+3 | generic(
+            ^
+Completion Results:
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
 #[test]
 fn kwargs_completion_mixed_params() {
     let code = r#"

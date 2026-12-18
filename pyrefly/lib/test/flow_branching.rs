@@ -8061,6 +8061,25 @@ def returns_normally() -> None:
 "#,
 );
 
+testcase!(
+    bug = "Code after a call to a generic `NoReturn` function is not reported unreachable",
+    test_unreachable_after_a_diverging_call_to_a_generic_function,
+    r#"
+from typing import NoReturn
+
+def fail_plain(msg: str) -> NoReturn: ...
+def fail_generic[T](msg: T) -> NoReturn: ...
+
+def after_plain_call() -> None:
+    fail_plain("x")
+    print(1)  # E: This code is unreachable
+
+def after_generic_call() -> None:
+    fail_generic("x")
+    print(2)
+"#,
+);
+
 // `os._exit` both ends the flow at bind time and is an expression statement, so it opens a gate
 // on the statement after it while that same statement begins the definitely-dead region. The
 // gated region ends where the certain one starts, leaving the gate nothing to describe.
