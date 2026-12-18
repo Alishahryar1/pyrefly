@@ -62,6 +62,39 @@ def view(holder: Holder[object]) -> Holder[int]:
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/6047
+testcase!(
+    bug = "An unused parameter in an inferred base prevents covariance",
+    test_variance_inferred_marker_base,
+    r#"
+class Marker[T]: ...
+
+class Producer[T](Marker[T]):
+    def __init__(self, value: T) -> None:
+        self._value = value
+
+    def get(self) -> T:
+        return self._value
+
+class Control[T]:
+    def __init__(self, value: T) -> None:
+        self._value = value
+
+    def get(self) -> T:
+        return self._value
+
+def widen(p: Producer[str], c: Control[str], m: Marker[str]) -> None:
+    p_wide: Producer[object] = p  # E: not assignable
+    c_wide: Control[object] = c
+    m_wide: Marker[object] = m  # E: not assignable
+    as_base: Marker[object] = p  # E: not assignable
+
+def narrow(p: Producer[object], m: Marker[object]) -> None:
+    p_narrow: Producer[str] = p  # E: not assignable
+    m_narrow: Marker[str] = m  # E: not assignable
+"#,
+);
+
 testcase!(
     test_union_absorption_plain_nominal_controls,
     r#"
