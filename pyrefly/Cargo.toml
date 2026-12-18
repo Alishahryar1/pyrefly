@@ -90,11 +90,11 @@ pyrefly_types = { path = "../crates/pyrefly_types" }
 pyrefly_util = { path = "../crates/pyrefly_util" }
 rayon = "1.12.0"
 regex = "1.13.2"
-ruff_notebook = "0.0.24"
-ruff_python_ast = { version = "0.0.24", features = ["serde"] }
-ruff_python_parser = { version = "0.0.24", features = ["stacker"] }
-ruff_source_file = "0.0.24"
-ruff_text_size = "0.0.24"
+ruff_notebook = "0.0.25"
+ruff_python_ast = { version = "0.0.25", features = ["serde"] }
+ruff_python_parser = { version = "0.0.25", features = ["stacker"] }
+ruff_source_file = "0.0.25"
+ruff_text_size = "0.0.25"
 scip = "0.10"
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }

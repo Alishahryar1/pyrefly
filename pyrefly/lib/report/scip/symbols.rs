@@ -408,7 +408,7 @@ impl<'a> SourceOrderVisitor<'a> for Builder {
         let name = match pattern {
             Pattern::MatchAs(x) => x.name.as_ref(),
             Pattern::MatchStar(x) => x.name.as_ref(),
-            Pattern::MatchMapping(x) => x.rest.as_ref(),
+            Pattern::MatchMapping(x) => x.find_rest(),
             _ => None,
         };
         if let Some(name) = name {

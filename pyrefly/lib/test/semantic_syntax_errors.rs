@@ -352,7 +352,7 @@ testcase!(
     r#"
 x: int = 1
 match x:
-    case 1 + 1:  # E: Parse error: Expected an imaginary number in complex literal pattern
+    case 1 + 1:  # E: Parse error: Expected an unparenthesized imaginary number in a complex literal pattern
         pass
 "#,
 );

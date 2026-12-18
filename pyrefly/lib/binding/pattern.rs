@@ -18,10 +18,12 @@ use ruff_python_ast::Expr;
 use ruff_python_ast::ExprNumberLiteral;
 use ruff_python_ast::ExprStringLiteral;
 use ruff_python_ast::Int;
+use ruff_python_ast::MappingPatternItem;
 use ruff_python_ast::MatchCase;
 use ruff_python_ast::Number;
 use ruff_python_ast::Pattern;
 use ruff_python_ast::PatternKeyword;
+use ruff_python_ast::PatternOrKeyword;
 use ruff_python_ast::StmtMatch;
 use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
@@ -338,9 +340,9 @@ impl<'a> BindingsBuilder<'a> {
             // exactly the instances of the class.
             Pattern::MatchClass(x) => x
                 .arguments
-                .patterns
+                .items
                 .iter()
-                .chain(x.arguments.keywords.iter().map(|kw| &kw.pattern))
+                .map(PatternOrKeyword::pattern)
                 .all(|p| p.is_irrefutable() || p.is_wildcard()),
             Pattern::MatchOr(x) => x
                 .patterns
@@ -797,7 +799,7 @@ impl<'a> BindingsBuilder<'a> {
             }
             Pattern::MatchMapping(x) => {
                 let mut narrow_ops = PatternNarrowOps::new();
-                let matches_all_mappings = x.keys.is_empty();
+                let matches_all_mappings = x.key_pattern_pairs().next().is_none();
                 let mut subject_idx = subject_idx;
                 let narrow_op = AtomicNarrowOp::IsMapping;
                 subject_idx = self.insert_binding(
@@ -808,7 +810,7 @@ impl<'a> BindingsBuilder<'a> {
                         NarrowUseLocation::Span(x.range()),
                     ),
                 );
-                let subject_op = if match_subject.has_local_subject() && !x.keys.is_empty() {
+                let subject_op = if match_subject.has_local_subject() && !matches_all_mappings {
                     NarrowOp::And(vec![
                         NarrowOp::Atomic(None, narrow_op),
                         NarrowOp::Atomic(None, AtomicNarrowOp::Placeholder),
@@ -817,9 +819,13 @@ impl<'a> BindingsBuilder<'a> {
                     NarrowOp::Atomic(None, narrow_op)
                 };
                 narrow_ops.and_all(match_subject.subject_narrow_op(subject_op, x.range));
-                x.keys
+                let rest = x.find_rest().cloned();
+                x.items
                     .into_iter()
-                    .zip(x.patterns)
+                    .filter_map(|item| match item {
+                        MappingPatternItem::KeyPatternPair { key, pattern } => Some((key, pattern)),
+                        MappingPatternItem::Rest(_) => None,
+                    })
                     .for_each(|(mut match_key_expr, pattern)| {
                         let mut match_key =
                             self.declare_current_idx(Key::Anon(match_key_expr.range()));
@@ -858,7 +864,7 @@ impl<'a> BindingsBuilder<'a> {
                 {
                     op.strip_placeholders();
                 }
-                if let Some(rest) = x.rest
+                if let Some(rest) = rest
                     && !Ast::is_synthesized_empty_identifier(&rest)
                 {
                     self.bind_definition(
@@ -897,28 +903,23 @@ impl<'a> BindingsBuilder<'a> {
                 // For single-slot builtins with exactly one positional arg, the pattern matches
                 // all instances of the type, so we don't need a placeholder
                 let is_exhaustive_single_slot = is_single_slot_builtin
-                    && x.arguments.patterns.len() == 1
-                    && x.arguments.keywords.is_empty();
+                    && matches!(x.arguments.items.as_ref(), [PatternOrKeyword::Pattern(_)]);
 
                 // Check whether all sub-patterns are irrefutable (e.g. wildcards like `_`).
                 // If so, the class pattern matches all instances, so we don't need a
                 // Placeholder that would block negative narrowing.
                 let all_args_irrefutable = x
                     .arguments
-                    .patterns
+                    .items
                     .iter()
-                    .all(|p| p.is_irrefutable() || p.is_wildcard())
-                    && x.arguments
-                        .keywords
-                        .iter()
-                        .all(|kw| kw.pattern.is_irrefutable() || kw.pattern.is_wildcard());
+                    .map(PatternOrKeyword::pattern)
+                    .all(|p| p.is_irrefutable() || p.is_wildcard());
                 // Class patterns with at least one refutable sub-pattern use a solve-time coverage check;
                 // the class is narrowed away when every sub-pattern exhausts its slot.
                 // The coverage check narrows the subject's name where the pattern does not match,
                 // so it needs the name to hold the subject's value where the case starts, or an
                 // alias of the whole subject to bind it again.
-                let coverage_check = (!x.arguments.patterns.is_empty()
-                    || !x.arguments.keywords.is_empty())
+                let coverage_check = !x.arguments.items.is_empty()
                     && !all_args_irrefutable
                     && !is_exhaustive_single_slot
                     && match_subject.as_single().is_some_and(|subject| {
@@ -930,7 +931,7 @@ impl<'a> BindingsBuilder<'a> {
 
                 let mut narrow_ops = match_subject
                     .subject_narrow_op(NarrowOp::Atomic(None, narrow_op.clone()), x.cls.range());
-                if (!x.arguments.patterns.is_empty() || !x.arguments.keywords.is_empty())
+                if !x.arguments.items.is_empty()
                     && !is_exhaustive_single_slot
                     && !all_args_irrefutable
                     && !coverage_check
@@ -945,7 +946,7 @@ impl<'a> BindingsBuilder<'a> {
                 if is_exhaustive_single_slot {
                     // For single-positional-slot builtins with exactly one positional pattern,
                     // bind the pattern directly to the narrowed subject (like MatchAs)
-                    let pattern = x.arguments.patterns.into_iter().next().unwrap();
+                    let pattern = x.arguments.items[0].pattern().clone();
                     let inner_narrow_ops = self.bind_pattern(
                         match_subject.clone(),
                         pattern,
@@ -963,7 +964,15 @@ impl<'a> BindingsBuilder<'a> {
                 // Normal MatchClass handling
                 // TODO: narrow class type vars based on pattern arguments
                 let mut coverage_keys: Vec<Idx<Key>> = Vec::new();
-                for (idx, pattern) in x.arguments.patterns.into_iter().enumerate() {
+                let mut positionals = Vec::new();
+                let mut keywords = Vec::new();
+                for item in x.arguments.items.into_vec() {
+                    match item {
+                        PatternOrKeyword::Pattern(pattern) => positionals.push(pattern),
+                        PatternOrKeyword::Keyword(keyword) => keywords.push(keyword),
+                    }
+                }
+                for (idx, pattern) in positionals.into_iter().enumerate() {
                     let attr_key = self.insert_binding(
                         Key::Anon(pattern.range()),
                         Binding::PatternMatchClassPositional(Box::new((
@@ -1011,7 +1020,7 @@ impl<'a> BindingsBuilder<'a> {
                     range: _,
                     attr,
                     pattern,
-                } in x.arguments.keywords
+                } in keywords
                 {
                     let subject_for_attr = if let Some(subject) = match_subject.as_single() {
                         MatchSubject::Single(

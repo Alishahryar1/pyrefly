@@ -347,12 +347,15 @@ impl Visit for Pattern {
             Pattern::MatchValue(_) => {}
             Pattern::MatchSingleton(_) => {}
             Pattern::MatchSequence(x) => x.patterns.iter().for_each(f),
-            Pattern::MatchMapping(x) => x.patterns.iter().for_each(f),
+            Pattern::MatchMapping(x) => x
+                .key_pattern_pairs()
+                .map(|(_, pattern)| pattern)
+                .for_each(f),
             Pattern::MatchClass(x) => x
                 .arguments
-                .patterns
+                .items
                 .iter()
-                .chain(x.arguments.keywords.iter().map(|x| &x.pattern))
+                .map(|item| item.pattern())
                 .for_each(f),
             Pattern::MatchStar(_) => {}
             Pattern::MatchAs(x) => {

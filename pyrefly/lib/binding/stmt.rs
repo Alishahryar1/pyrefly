@@ -47,9 +47,6 @@ use ruff_python_ast::ExprUnaryOp;
 use ruff_python_ast::Identifier;
 use ruff_python_ast::Parameters;
 use ruff_python_ast::Pattern;
-use ruff_python_ast::PatternMatchAs;
-use ruff_python_ast::PatternMatchMapping;
-use ruff_python_ast::PatternMatchStar;
 use ruff_python_ast::Stmt;
 use ruff_python_ast::StmtAssign;
 use ruff_python_ast::StmtFor;
@@ -745,17 +742,8 @@ impl<'a> Visitor<'a> for LoopMentions {
     }
 
     fn visit_pattern(&mut self, pattern: &'a Pattern) {
-        match pattern {
-            Pattern::MatchAs(PatternMatchAs {
-                name: Some(name), ..
-            })
-            | Pattern::MatchStar(PatternMatchStar {
-                name: Some(name), ..
-            })
-            | Pattern::MatchMapping(PatternMatchMapping {
-                rest: Some(name), ..
-            }) => self.bind(&name.id),
-            _ => {}
+        if let Some(name) = pattern.capture_name() {
+            self.bind(&name.id);
         }
         walk_pattern(self, pattern);
     }

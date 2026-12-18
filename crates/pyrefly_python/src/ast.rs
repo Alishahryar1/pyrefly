@@ -415,7 +415,7 @@ impl Ast {
                 }
             }
             Pattern::MatchMapping(x) => {
-                if let Some(x) = &x.rest {
+                if let Some(x) = x.find_rest() {
                     f(x);
                 }
             }

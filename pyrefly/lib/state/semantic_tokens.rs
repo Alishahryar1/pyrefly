@@ -39,6 +39,7 @@ use ruff_python_ast::InterpolatedStringElement;
 use ruff_python_ast::ModModule;
 use ruff_python_ast::Operator;
 use ruff_python_ast::Pattern;
+use ruff_python_ast::PatternOrKeyword;
 use ruff_python_ast::Stmt;
 use ruff_python_ast::StmtClassDef;
 use ruff_python_ast::StmtImport;
@@ -909,8 +910,14 @@ impl<'a> SemanticTokenBuilder<'a> {
     /// A keyword in a class pattern, like `x` in `case Point(x=0)`, names an attribute.
     fn process_class_pattern_keywords(&mut self, pattern: &Pattern) {
         if let Pattern::MatchClass(class_pattern) = pattern {
-            for keyword in &class_pattern.arguments.keywords {
-                self.push_if_in_range(keyword.attr.range, SemanticTokenTypes::Property, Vec::new());
+            for item in &class_pattern.arguments.items {
+                if let PatternOrKeyword::Keyword(keyword) = item {
+                    self.push_if_in_range(
+                        keyword.attr.range,
+                        SemanticTokenTypes::Property,
+                        Vec::new(),
+                    );
+                }
             }
         }
         pattern.recurse(&mut |x| self.process_class_pattern_keywords(x));
