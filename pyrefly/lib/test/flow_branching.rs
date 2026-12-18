@@ -8062,7 +8062,6 @@ def returns_normally() -> None:
 );
 
 testcase!(
-    bug = "Code after a call to a generic `NoReturn` function is not reported unreachable",
     test_unreachable_after_a_diverging_call_to_a_generic_function,
     r#"
 from typing import NoReturn
@@ -8076,7 +8075,7 @@ def after_plain_call() -> None:
 
 def after_generic_call() -> None:
     fail_generic("x")
-    print(2)
+    print(2)  # E: This code is unreachable
 "#,
 );
 

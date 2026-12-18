@@ -1280,7 +1280,7 @@ cast()
 4 | cast()
          ^
 Signature Help Result: active=0
-- def cast[_T](typ: type[_T], val: Any) -> _T: ...
+- def cast[_T](typ: type[_T], val: Any) -> _T: ..., parameters=[typ: type[_T], val: Any], active parameter = 0
 - def cast(typ: str, val: Any) -> Any: ..., parameters=[typ: str, val: Any], active parameter = 0
 - def cast(typ: object, val: Any) -> Any: ..., parameters=[typ: object, val: Any], active parameter = 0
 "#

@@ -1900,17 +1900,7 @@ Record(value='text')
             let call_type = transaction
                 .get_expected_type_at(&main, position)
                 .map(|ty| ty.display_with(&type_env).to_string());
-            // Signature help cannot currently recover this generic call's parameter type.
-            if caller[..offset]
-                .lines()
-                .last()
-                .unwrap()
-                .starts_with("generic(")
-            {
-                assert!(call_type.is_none());
-            } else {
-                assert_eq!(call_type, Some("str".to_owned()));
-            }
+            assert_eq!(call_type, Some("str".to_owned()));
             let expected = if retention == Require::Everything {
                 Some("str".to_owned())
             } else {

@@ -2831,6 +2831,11 @@ impl Type {
         match self {
             Type::Callable(callable) => Some(*callable),
             Type::Function(function) => Some(function.signature),
+            Type::Forall(forall) => match forall.body {
+                Forallable::Function(function) => Some(function.signature),
+                Forallable::Callable(callable) => Some(callable),
+                Forallable::TypeAlias(_) => None,
+            },
             Type::BoundMethod(bound_method) => match bound_method.func {
                 BoundMethodType::Function(function) => Some(function.signature),
                 BoundMethodType::Forall(forall) => Some(forall.body.signature),

@@ -2973,8 +2973,6 @@ Completion Results:
     );
 }
 
-// Bug: a call to a generic function offers no keyword arguments.
-// https://github.com/facebook/pyrefly/issues/5657
 #[test]
 fn kwargs_completion_generic_function() {
     let code = r#"
@@ -2990,6 +2988,8 @@ generic(
 3 | generic(
             ^
 Completion Results:
+- (Variable) nullable=: bool
+- (Variable) x=: T | None
 "#
         .trim(),
         report.trim(),
