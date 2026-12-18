@@ -165,6 +165,45 @@ print(baz)
 }
 
 #[test]
+fn goto_def_after_del_of_two_attributes() {
+    let code = r#"
+class Foo:
+    def bar(self) -> None:
+        self.a = 1
+        self.b = 2
+        del self.a, self.b
+#                   ^
+        print(self)
+#             ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(!report.contains("Definition Result: None"), "{report}");
+    assert_eq!(
+        report
+            .matches("3 |     def bar(self) -> None:\n                ^^^^")
+            .count(),
+        2,
+        "{report}"
+    );
+}
+
+#[test]
+fn goto_def_after_del_of_item() {
+    let code = r#"
+def foo(xs: list[int]) -> None:
+    del xs[0]
+    print(xs)
+#         ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(!report.contains("Definition Result: None"), "{report}");
+    assert!(
+        report.contains("2 | def foo(xs: list[int]) -> None:\n            ^^"),
+        "{report}"
+    );
+}
+
+#[test]
 fn goto_def_of_type_alias_in_type_alias() {
     let code = r#"
 type Foo = int

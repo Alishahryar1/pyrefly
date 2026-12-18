@@ -1,0 +1,52 @@
+# < definition scip-python python snapshot-util 0.1 main/__init__:
+
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This source code is licensed under the MIT license found in the
+# LICENSE file in the root directory of this source tree.
+
+# Deleting an attribute leaves the object bound: every use of `self` and `foo` refers to the
+# parameter.
+
+
+class Foo:
+#     ^^^ definition  snapshot-util 0.1 main/Foo#
+    a = 1
+#   ^ definition  snapshot-util 0.1 main/Foo#a.
+    b = 2
+#   ^ definition  snapshot-util 0.1 main/Foo#b.
+
+
+class Bar(Foo):
+#     ^^^ definition  snapshot-util 0.1 main/Bar#
+#     relationship implementation scip-python python snapshot-util 0.1 main/Foo#
+#         ^^^ reference  snapshot-util 0.1 main/Foo#
+    def baz(self):
+#       ^^^ definition  snapshot-util 0.1 main/Bar#baz().
+#           ^^^^ definition  snapshot-util 0.1 main/Bar#baz().(self)
+        del self.a
+#           ^^^^ reference  snapshot-util 0.1 main/Bar#baz().(self)
+#                ^ reference  snapshot-util 0.1 main/Foo#a.
+        return self
+#              ^^^^ reference  snapshot-util 0.1 main/Bar#baz().(self)
+
+    def qux(self):
+#       ^^^ definition  snapshot-util 0.1 main/Bar#qux().
+#           ^^^^ definition  snapshot-util 0.1 main/Bar#qux().(self)
+        del self.a, self.b
+#           ^^^^ reference  snapshot-util 0.1 main/Bar#qux().(self)
+#                ^ reference  snapshot-util 0.1 main/Foo#a.
+#                   ^^^^ reference  snapshot-util 0.1 main/Bar#qux().(self)
+#                        ^ reference  snapshot-util 0.1 main/Foo#b.
+        return self
+#              ^^^^ reference  snapshot-util 0.1 main/Bar#qux().(self)
+
+
+def quux(foo):
+#   ^^^^ definition  snapshot-util 0.1 main/quux().
+#        ^^^ definition  snapshot-util 0.1 main/quux().(foo)
+    del foo.attr
+#       ^^^ reference  snapshot-util 0.1 main/quux().(foo)
+    return foo
+#          ^^^ reference  snapshot-util 0.1 main/quux().(foo)
+

@@ -1322,6 +1322,7 @@ mod tests {
         builtin_imports,
         class_nohint,
         comprehensions,
+        del_attribute,
         dunder_vars,
         editable_install,
         empty_project_name_version,
