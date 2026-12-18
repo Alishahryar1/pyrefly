@@ -3024,9 +3024,7 @@ impl Solver {
         for (range, label) in tcc.annotations {
             builder = builder.with_annotation(range, label);
         }
-        if let Some(detail) = subset_error.to_error_msg(env) {
-            builder = builder.with_detail(detail);
-        }
+        builder = builder.with_details(subset_error.to_error_details(env));
         if let Some(detail) = tcc.detail {
             builder = builder.with_detail(detail);
         }
@@ -3533,6 +3531,17 @@ impl ParamsSubsetError {
     }
 }
 
+/// A keyword from a TypedDict's extra items can bind to a narrower named parameter.
+#[derive(Debug, Clone)]
+pub(crate) struct TypedDictKeywordBindingError {
+    pub(crate) typed_dict: Name,
+    pub(crate) implicitly_open: bool,
+    pub(crate) keyword: Name,
+    pub(crate) value_type: Type,
+    pub(crate) parameter_type: Type,
+    pub(crate) cause: SubsetError,
+}
+
 /// If a got <: want check fails, the failure reason
 #[derive(Debug, Clone)]
 pub(crate) enum SubsetError {
@@ -3563,6 +3572,7 @@ pub(crate) enum SubsetError {
     /// A function without **kwargs is not assignable to a function with Unpack-ed TypedDict **kwargs
     /// unless the TypedDict is closed.
     OpenTypedDictKwargs(Name),
+    TypedDictKeywordBinding(Box<TypedDictKeywordBindingError>),
     /// The closed tuple alias comparison could not finish within its work limit.
     TypeAliasComparisonLimit,
     // TODO(rechen): replace this with specific reasons
@@ -3580,6 +3590,7 @@ impl SubsetError {
                 CallableSubsetError::Params(ParamsSubsetError { error, .. })
                 | CallableSubsetError::Return(error) => error.cause(),
             },
+            SubsetError::TypedDictKeywordBinding(err) => err.cause.cause(),
             _ => self,
         }
     }
@@ -3599,11 +3610,19 @@ impl SubsetError {
         }
     }
 
-    pub(crate) fn to_error_msg(self, env: &dyn TypeEnv) -> Option<String> {
-        match self {
+    pub(crate) fn to_error_details(self, env: &dyn TypeEnv) -> Vec<String> {
+        let mut details = Vec::new();
+        self.append_error_details(env, &mut details);
+        details
+    }
+
+    fn append_error_details(self, env: &dyn TypeEnv, details: &mut Vec<String>) {
+        let detail = match self {
             SubsetError::Callable(err) => match *err {
                 CallableSubsetError::Params(ParamsSubsetError { error, .. })
-                | CallableSubsetError::Return(error) => error.to_error_msg(env),
+                | CallableSubsetError::Return(error) => {
+                    return error.append_error_details(env, details);
+                }
             },
             SubsetError::PosParamName(got, want) => Some(format!(
                 "Positional parameter name mismatch: got `{got}`, want `{want}`"
@@ -3638,13 +3657,21 @@ impl SubsetError {
                 "Protocol `{protocol}` requires attribute `{attribute}`"
             )),
             SubsetError::IncompatibleAttribute(inner) => {
-                let (protocol, got, attribute, err) = &*inner;
-                Some(err.to_error_msg(
+                let (protocol, got, attribute, err) = *inner;
+                details.push(err.to_error_msg(
                     env,
                     &Name::new(got.display_with(env).to_string()),
-                    protocol,
-                    attribute,
-                ))
+                    &protocol,
+                    &attribute,
+                ));
+                match err {
+                    AttrSubsetError::Covariant { subset_error, .. }
+                    | AttrSubsetError::Invariant { subset_error, .. }
+                    | AttrSubsetError::Contravariant { subset_error, .. } => {
+                        return subset_error.append_error_details(env, details);
+                    }
+                    _ => None,
+                }
             }
             SubsetError::TypedDict(err) => Some(err.to_error_msg(env)),
             SubsetError::OpenTypedDict(err) => Some(err.to_error_msg(env)),
@@ -3659,11 +3686,33 @@ impl SubsetError {
             SubsetError::OpenTypedDictKwargs(td) => Some(format!(
                 "Callable without `**kwargs` cannot be assigned to callable with `**kwargs: Unpack[{td}]`, because `{td}` is not closed and may have additional unknown keys"
             )),
+            SubsetError::TypedDictKeywordBinding(err) => {
+                let TypedDictKeywordBindingError {
+                    typed_dict,
+                    implicitly_open,
+                    keyword,
+                    value_type,
+                    parameter_type,
+                    cause,
+                } = *err;
+                let extra_items = if implicitly_open {
+                    "is an open TypedDict"
+                } else {
+                    "allows extra items"
+                };
+                details.push(format!(
+                    "`{typed_dict}` {extra_items}, so an undeclared keyword `{keyword}` can bind to parameter `{keyword}`, but its value type `{}` is not assignable to `{}`",
+                    value_type.deterministic_printing().display_with(env),
+                    parameter_type.deterministic_printing().display_with(env),
+                ));
+                return cause.append_error_details(env, details);
+            }
             SubsetError::TypeAliasComparisonLimit => {
                 Some(Self::TYPE_ALIAS_COMPARISON_LIMIT_MESSAGE.to_owned())
             }
             SubsetError::Other => None,
-        }
+        };
+        details.extend(detail);
     }
 }
 

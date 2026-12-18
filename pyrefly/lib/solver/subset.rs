@@ -88,6 +88,7 @@ use crate::solver::solver::Subset;
 use crate::solver::solver::SubsetCacheEntry;
 use crate::solver::solver::SubsetError;
 use crate::solver::solver::SubsetWithSnapshotResult;
+use crate::solver::solver::TypedDictKeywordBindingError;
 use crate::solver::solver::TypedDictSubsetError;
 
 /// Extract a `TypeAliasData` reference from a `Type` that wraps one,
@@ -1109,12 +1110,34 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 }
             }
             // Named upper keywords have already matched and removed their lower entries.
-            for (_, (l_ty, _, l_param)) in l_keywords
+            for (name, (l_ty, _, l_param)) in l_keywords
                 .iter()
                 .sorted_by_key(|(name, (_, _, param))| (ptr::from_ref(*param), *name))
             {
-                compare(self, u_ty, l_ty)
-                    .map_err(|e| lists.error_at(Some(l_param), u_kwargs_param, e))?;
+                compare(self, u_ty, l_ty).map_err(|cause| {
+                    let error =
+                        if let Some(Param::Kwargs(_, Type::Unpack(inner, UnpackKind::Kwargs))) =
+                            u_kwargs_param
+                            && let Type::ClassType(typed_dict) = &**inner
+                        {
+                            SubsetError::TypedDictKeywordBinding(Box::new(
+                                TypedDictKeywordBindingError {
+                                    typed_dict: typed_dict.name(&self.type_order).clone(),
+                                    implicitly_open: matches!(
+                                        self.type_order.typed_dict_extra_items(typed_dict),
+                                        ExtraItems::Default
+                                    ),
+                                    keyword: name.clone(),
+                                    value_type: u_ty.clone(),
+                                    parameter_type: l_ty.clone(),
+                                    cause,
+                                },
+                            ))
+                        } else {
+                            cause
+                        };
+                    lists.error_at(Some(l_param), u_kwargs_param, error)
+                })?;
             }
         }
         // Report the first required keyword parameter of `l` that `u` does not provide.

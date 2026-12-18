@@ -1069,14 +1069,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                             ));
                                         }
                                         Err(subset_err) => {
-                                            let error_msg = subset_err
-                                                .to_error_msg(self)
+                                            let mut details =
+                                                subset_err.to_error_details(self).into_iter();
+                                            let error_msg = details
+                                                .next()
                                                 .map(|msg| format!(": {msg}"))
                                                 .unwrap_or_default();
                                             unsafe_overlap_errors.push(format!(
                                                 "Attribute `{}` has incompatible types{}",
                                                 field_name, error_msg,
                                             ));
+                                            unsafe_overlap_errors.extend(details);
                                         }
                                     }
                                 }
