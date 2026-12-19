@@ -812,40 +812,75 @@ impl NarrowedFacets {
         let entries = layers.iter().map(|layer| layer.own.len()).sum::<usize>();
         let mut own: SmallMap<FacetKind, LayerEntry> =
             SmallMap::with_capacity(entries.min(self.len()));
-        for layer in layers.into_iter().rev() {
-            for (facet, entry) in layer.own.iter_hashed() {
-                match entry {
-                    // Within the merged layers, a facet that a lower one removed is set again
-                    // after the others.
-                    LayerEntry::Set(value) => match own.get_mut_hashed(facet) {
-                        Some(LayerEntry::Set(old)) => *old = value.clone(),
-                        Some(LayerEntry::Moved(old)) => **old = value.clone(),
-                        Some(LayerEntry::Removed) => {
-                            own.shift_remove_hashed(facet);
-                            let value = Box::new(value.clone());
-                            own.insert_hashed(facet.cloned(), LayerEntry::Moved(value));
-                        }
+        let only_sets = layers.iter().all(|layer| {
+            layer
+                .own
+                .values()
+                .all(|entry| matches!(entry, LayerEntry::Set(_)))
+        });
+        if only_sets {
+            // Without moves or removals, every facet keeps the place of its lowest entry.
+            for layer in layers.into_iter().rev() {
+                for (facet, entry) in layer.own.iter_hashed() {
+                    match own.get_mut_hashed(facet) {
+                        Some(old) => *old = entry.clone(),
                         None => {
                             own.insert_hashed(facet.cloned(), entry.clone());
                         }
-                    },
-                    LayerEntry::Moved(value) => {
-                        own.shift_remove_hashed(facet);
-                        let value = value.clone();
-                        let entry = if base_has(facet) {
-                            LayerEntry::Moved(value)
-                        } else {
-                            LayerEntry::Set(*value)
-                        };
-                        own.insert_hashed(facet.cloned(), entry);
-                    }
-                    LayerEntry::Removed if base_has(facet) => {
-                        own.insert_hashed(facet.cloned(), LayerEntry::Removed);
-                    }
-                    LayerEntry::Removed => {
-                        own.shift_remove_hashed(facet);
                     }
                 }
+            }
+        } else {
+            // The merged entries in order, and the place of the latest entry of each facet. An
+            // entry that moves to the end or is dropped leaves a hole instead of shifting the
+            // entries after it, so the merge is linear in the entries of the merged layers.
+            let mut merged: Vec<Option<(Hashed<&FacetKind>, LayerEntry)>> =
+                Vec::with_capacity(entries);
+            let mut places: SmallMap<&FacetKind, usize> = SmallMap::with_capacity(entries);
+            for layer in layers.into_iter().rev() {
+                for (facet, entry) in layer.own.iter_hashed() {
+                    let place = places
+                        .get_hashed(facet)
+                        .copied()
+                        .filter(|place| merged[*place].is_some());
+                    let current = place.and_then(|place| Some(&mut merged[place].as_mut()?.1));
+                    let new = match (entry, current) {
+                        (LayerEntry::Set(value), Some(LayerEntry::Set(old))) => {
+                            *old = value.clone();
+                            continue;
+                        }
+                        (LayerEntry::Set(value), Some(LayerEntry::Moved(old))) => {
+                            **old = value.clone();
+                            continue;
+                        }
+                        // Within the merged layers, a facet that a lower one removed is set again
+                        // after the others.
+                        (LayerEntry::Set(value), Some(LayerEntry::Removed)) => {
+                            Some(LayerEntry::Moved(Box::new(value.clone())))
+                        }
+                        (LayerEntry::Set(_), None) => Some(entry.clone()),
+                        (LayerEntry::Moved(value), _) if base_has(facet) => {
+                            Some(LayerEntry::Moved(value.clone()))
+                        }
+                        (LayerEntry::Moved(value), _) => Some(LayerEntry::Set((**value).clone())),
+                        (LayerEntry::Removed, Some(current)) if base_has(facet) => {
+                            *current = LayerEntry::Removed;
+                            continue;
+                        }
+                        (LayerEntry::Removed, None) if base_has(facet) => Some(LayerEntry::Removed),
+                        (LayerEntry::Removed, _) => None,
+                    };
+                    if let Some(place) = place {
+                        merged[place] = None;
+                    }
+                    if let Some(new) = new {
+                        places.insert_hashed(facet, merged.len());
+                        merged.push(Some((facet, new)));
+                    }
+                }
+            }
+            for (facet, entry) in merged.into_iter().flatten() {
+                own.insert_hashed_unique_unchecked(facet.cloned(), entry);
             }
         }
         Self(Arc::new(FacetLayer {
@@ -2843,6 +2878,145 @@ mod tests {
         assert_eq!(order(&merged), expected);
         assert_eq!(order(&merged.merged(None, LayerState::Sealed)), expected);
         assert_eq!(merged.get(&key(0)), Some(&other));
+    }
+
+    /// Merging layers that remove facets, set them again and move them keeps the order of a flat
+    /// map, where a facet that is removed and set again comes last, and keeps a removal or a move
+    /// only for a facet that the chain below the merged layers has.
+    #[test]
+    fn test_narrowed_facets_merge_with_removals() {
+        let env = TestTypeEnv::new();
+        let value = |class_name: &str| NarrowedFacet::Leaf(fake_class_type(&env, class_name));
+        let n = SMALL_FACETS + 4;
+        let mut base = NarrowedFacets::default();
+        let mut flat = SmallMap::new();
+        for i in 0..n {
+            base.update(&key(i), |_| Some(value("Foo")));
+            flat.insert(key(i), value("Foo"));
+        }
+        base.seal();
+        // One answer for each group of changes, each in a layer of its own.
+        let answers: [&[(usize, Option<&str>)]; 4] = [
+            &[(0, None), (n, Some("Bar")), (n + 1, Some("Bar"))],
+            &[(0, Some("Baz")), (n, None), (1, Some("Baz"))],
+            &[
+                (n + 1, None),
+                (n + 1, Some("Qux")),
+                (2, None),
+                (n, Some("Qux")),
+            ],
+            &[(2, Some("Bar")), (0, Some("Qux"))],
+        ];
+        let mut facets = base.clone();
+        for changes in answers {
+            for (i, class_name) in changes {
+                let new = class_name.map(value);
+                facets.update(&key(*i), |_| new.clone());
+                match new {
+                    Some(new) => {
+                        flat.insert(key(*i), new);
+                    }
+                    None => {
+                        flat.shift_remove(&key(*i));
+                    }
+                }
+            }
+            facets.seal();
+        }
+        assert_eq!(facets.0.depth, answers.len() as u32);
+        let order = |facets: &NarrowedFacets| {
+            facets
+                .iter()
+                .map(|(facet, _)| facet.clone())
+                .collect::<Vec<_>>()
+        };
+        let expected: Vec<_> = [1]
+            .into_iter()
+            .chain(3..n)
+            .chain([0, n + 1, n, 2])
+            .map(key)
+            .collect();
+        assert_eq!(order(&facets), expected);
+        let merged = facets.merged(Some(&base), LayerState::Sealed);
+        assert!(Arc::ptr_eq(&merged.0.below.as_ref().unwrap().0, &base.0));
+        let entries: Vec<_> = merged
+            .0
+            .own
+            .iter()
+            .map(|(facet, entry)| {
+                let kind = match entry {
+                    LayerEntry::Set(_) => "set",
+                    LayerEntry::Moved(_) => "moved",
+                    LayerEntry::Removed => "removed",
+                };
+                (facet.clone(), kind)
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                (key(0), "moved"),
+                (key(1), "set"),
+                (key(n + 1), "set"),
+                (key(n), "set"),
+                (key(2), "moved"),
+            ]
+        );
+        for facets in [merged, facets.merged(None, LayerState::Sealed)] {
+            check_flat(&facets, &flat, n + 2);
+        }
+    }
+
+    /// An attribute of an attribute that is deleted and narrowed again in every answer comes last
+    /// in the nested facets, also once compaction merges the layers that deleted it.
+    #[test]
+    fn test_type_info_nested_delete_and_narrow_again() {
+        let env = TestTypeEnv::new();
+        let mut type_info = TypeInfo::of_ty(fake_class_type(&env, "Foo"));
+        let mut flat = SmallMap::new();
+        let n = SMALL_FACETS + 4 * MIN_COMPACTED_DEPTH as usize;
+        for i in 0..n {
+            type_info.add_narrow(&nested_attribute(i), fake_class_type(&env, "Bar"));
+            type_info.seal();
+            flat.insert(nested_attribute(i), "Bar");
+        }
+        for i in 0..n {
+            let narrowed = if i % 2 == 0 { "Baz" } else { "Qux" };
+            type_info.update_for_assignment(&nested_attribute(i), None);
+            type_info.add_narrow(&nested_attribute(i), fake_class_type(&env, narrowed));
+            type_info.seal();
+            flat.shift_remove(&nested_attribute(i));
+            flat.insert(nested_attribute(i), narrowed);
+            if i % 3 == 0 {
+                type_info.update_for_assignment(&nested_attribute(i), None);
+                type_info.seal();
+                flat.shift_remove(&nested_attribute(i));
+            }
+        }
+        let foo = FacetKind::Attribute(Name::new_static("foo"));
+        let Some(NarrowedFacet::WithoutRoot { facets, .. }) =
+            type_info.facets.as_ref().unwrap().get(&foo)
+        else {
+            unreachable!("`foo` has only narrowed attributes");
+        };
+        let expected: Vec<_> = flat
+            .iter()
+            .map(|(facets, class_name)| {
+                (
+                    facets.last().clone(),
+                    NarrowedFacet::Leaf(fake_class_type(&env, class_name)),
+                )
+            })
+            .collect();
+        let actual: Vec<_> = facets
+            .iter()
+            .map(|(facet, value)| (facet.clone(), value.clone()))
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            facets.merged(None, LayerState::Sealed).iter().count(),
+            expected.len()
+        );
     }
 
     /// Random versions, each made from an earlier one by a few writes and removals of new keys,

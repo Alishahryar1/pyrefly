@@ -1035,6 +1035,26 @@ fn attribute_writes_with_joins(functions: usize, writes: usize, bad: Option<usiz
     format!("class C:\n{attributes}\n\n{functions}")
 }
 
+/// One function that narrows `count` attributes of one object, then deletes each attribute and
+/// narrows it again, then reads the first and last. With `bad`, it also writes a `str` to that
+/// attribute after narrowing it again.
+fn delete_and_narrow_again(count: usize, bad: Option<usize>) -> String {
+    let attributes = joined(count, "\n", |i| format!("    a{i}: int | None"));
+    let narrows = joined(count, "\n", |i| format!("    assert o.a{i} is not None"));
+    let again = joined(count, "\n", |i| {
+        let write = if bad == Some(i) {
+            format!("\n    o.a{i} = 'x'")
+        } else {
+            String::new()
+        };
+        format!("    del o.a{i}\n    assert o.a{i} is not None{write}")
+    });
+    let last = count - 1;
+    let function =
+        format!("def f(o: C) -> None:\n{narrows}\n{again}\n    print(o.a0, o.a{last})\n");
+    format!("class C:\n{attributes}\n\n{function}")
+}
+
 /// Each write of an attribute adds a layer of facets on top of the facets that the previous
 /// answer holds, so these measure keeping a long chain of layers short.
 fn facet_layers(c: &mut Criterion) {
@@ -1061,6 +1081,20 @@ fn facet_layers(c: &mut Criterion) {
             &format!("facet_layers/joins_every_4_of_40{name}"),
             attribute_writes_with_joins(500, 40, bad),
             if bad.is_some() { 500 } else { 0 },
+        );
+    }
+    let count = 4000;
+    for (name, bad) in [
+        ("", None),
+        ("_error_first", Some(0)),
+        ("_error_middle", Some(count / 2)),
+        ("_error_last", Some(count - 1)),
+    ] {
+        measure(
+            c,
+            &format!("facet_layers/delete_and_narrow_again_{count}{name}"),
+            delete_and_narrow_again(count, bad),
+            usize::from(bad.is_some()),
         );
     }
 }
