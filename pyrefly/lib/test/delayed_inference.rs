@@ -71,6 +71,67 @@ assert_type(x, list[int])
 );
 
 testcase!(
+    test_empty_tuple_constructor_first_use,
+    r#"
+from collections import Counter, deque
+from typing import Iterator, Never, assert_type
+
+assert_type(iter(()), Iterator[Never])
+xs = list(())
+xs.append(1)
+assert_type(xs, list[int])
+ys = set(())
+ys.add("x")
+assert_type(ys, set[str])
+assert_type(list(()).count(1), int)
+assert_type(Counter(())["x"], int)
+assert_type(deque(()).count(1), int)
+deque(()) + deque([1])
+zs: list[Never] = list(())
+zs.append(1)  # E: is not assignable to
+"#,
+);
+
+testcase!(
+    test_empty_tuple_constructor_members,
+    r#"
+class Base:
+    features = tuple()
+
+class Child(Base):
+    features = ("x",)
+
+tuple().__lt__((1,))
+tuple().__class__([1])
+tuple(iter(())).__lt__((1,))
+tuple(iter(())).__class__([1])
+"#,
+);
+
+testcase!(
+    test_empty_iterator_constructor_first_use,
+    r#"
+from collections.abc import Callable, Iterable
+from typing import Never, assert_type
+
+def first[T](xs: Iterable[T]) -> T: ...
+def fail() -> Never: ...
+class Factory[T]:
+    def __init__(self, fn: Callable[[], T]): ...
+    def put(self, value: T): ...
+
+assert_type(first(()), Never)
+factory = Factory(fail)
+factory.put(1)  # E: is not assignable to
+xs = list(iter(()))
+xs.append(1)
+assert_type(xs, list[int])
+ys = list((1,))
+ys.append("s")  # E: is not assignable to
+"#,
+);
+
+testcase!(
     test_empty_list_check,
     r#"
 from typing import Literal, assert_type

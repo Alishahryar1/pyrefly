@@ -2857,7 +2857,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             call_boundary.defer_quantified(qs);
         }
-        let call_context = call_context.with_shape_extension_vars(shape_extension_vars);
+        let mut call_context = call_context.with_shape_extension_vars(shape_extension_vars);
+        call_context.inferring_constructor = ctor_targs.as_ref().is_some_and(|ctor| ctor.infer);
         let self_arg = self_obj.as_ref().map(|ty| CallArg::ty(ty, arguments_range));
         let mut argmap = match callable.params {
             Params::List(params) | Params::Partial(params) => self.callable_infer_params(

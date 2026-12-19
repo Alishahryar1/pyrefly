@@ -57,6 +57,7 @@ use pyrefly_types::quantified::QuantifiedOrigin;
 use pyrefly_types::read_only::IsFinalVariableInitialized;
 use pyrefly_types::read_only::ReadOnlyReason;
 use pyrefly_types::simplify::unions;
+use pyrefly_types::tuple::Tuple;
 use pyrefly_types::type_var::Restriction;
 use pyrefly_types::typed_dict::TypedDictField;
 use pyrefly_types::types::AnyStyle;
@@ -81,7 +82,6 @@ use pyrefly_util::visit::Visit;
 use pyrefly_util::visit::VisitMut;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprCall;
-use ruff_python_ast::ExprTuple;
 use ruff_python_ast::helpers::is_dunder;
 use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
@@ -3030,20 +3030,27 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.error(errors, x.range(), ErrorKind::ImplicitAnyAttribute, "This expression is implicitly inferred to be `Any | None`. Please provide an explicit type annotation.".to_owned());
                 self.union(self.heap.mk_none(), self.heap.mk_any_implicit())
             }
-            // We interpret `self.foo = ()` to mean the type of foo is an arbitrary-length tuple,
-            // since an empty tuple base attr almost always means to hold a tuple of something in
-            // derived classes. We also exclude `__match_args__` and `__slots__` because their values
-            // are semantically significant.
-            (None, Expr::Tuple(ExprTuple { elts, .. }))
-                if elts.is_empty() && *name != dunder::MATCH_ARGS && *name != dunder::SLOTS =>
-            {
-                self.error(errors, x.range(), ErrorKind::ImplicitAnyAttribute, "This expression is implicitly inferred to be `tuple[Any, ...]`. Please provide an explicit type annotation.".to_owned());
-                self.heap.mk_unbounded_tuple(self.heap.mk_any_implicit())
-            }
             (None, _) => self.expr_infer(x, errors),
         };
         self.expand_mut(&mut ty);
         if annotation.is_none() {
+            // An unannotated empty tuple initializer often reserves a field for subclasses.
+            // Keep the exact shape of __match_args__ and __slots__.
+            if *name != dunder::MATCH_ARGS
+                && *name != dunder::SLOTS
+                && matches!(&ty, Type::Tuple(Tuple::Concrete(elts)) if elts.is_empty())
+                && match x {
+                    Expr::Tuple(_) => true,
+                    Expr::Call(call) => {
+                        matches!(self.expr_infer(&call.func, &self.error_swallower()),
+                        Type::ClassDef(cls) if cls.is(KnownClass::Tuple))
+                    }
+                    _ => false,
+                }
+            {
+                self.error(errors, x.range(), ErrorKind::ImplicitAnyAttribute, "This expression is implicitly inferred to be `tuple[Any, ...]`. Please provide an explicit type annotation.".to_owned());
+                ty = self.heap.mk_unbounded_tuple(self.heap.mk_any_implicit());
+            }
             self.error_any_type(AnyTypeSite::UnannotatedAttribute, &ty, x.range(), errors);
         }
         ty

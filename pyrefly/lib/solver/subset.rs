@@ -3435,6 +3435,14 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
             {
                 Ok(())
             }
+            // An empty source gives a fresh container no element type. Leave it open for first use.
+            (_, Type::ClassType(want))
+                if self.active_call_context.inferring_constructor
+                    && want.is(KnownClass::TypingIterable)
+                    && got.is_known_empty_iterable() =>
+            {
+                Ok(())
+            }
             (Type::ClassType(got), Type::ClassType(want)) => {
                 let got_is_protocol = self.type_order.is_protocol(got.class_object());
                 let want_is_protocol = self.type_order.is_protocol(want.class_object());

@@ -1556,6 +1556,19 @@ impl Type {
         matches!(self, Type::Never(_))
     }
 
+    pub fn is_known_empty_iterable(&self) -> bool {
+        match self {
+            Type::Tuple(Tuple::Concrete(elts)) => elts.is_empty(),
+            Type::Tuple(Tuple::Unbounded(elt)) => elt.is_never(),
+            Type::ClassType(cls)
+                if cls.is(KnownClass::TypingIterator) || cls.is(KnownClass::TypingIterable) =>
+            {
+                matches!(cls.targs().as_slice(), [elt] if elt.is_never())
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_promotable(&self) -> bool {
         match self {
             Type::Literal(lit) => lit.style == LitStyle::Implicit,

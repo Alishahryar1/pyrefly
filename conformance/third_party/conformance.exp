@@ -13723,8 +13723,8 @@
     {
       "code": -2,
       "column": 18,
-      "concise_description": "`tuple[Never, ...]` is not assignable to `TypeForm[Any]`",
-      "description": "`tuple[Never, ...]` is not assignable to `TypeForm[Any]`",
+      "concise_description": "`tuple[()]` is not assignable to `TypeForm[Any]`",
+      "description": "`tuple[()]` is not assignable to `TypeForm[Any]`",
       "line": 67,
       "name": "bad-assignment",
       "severity": "error",

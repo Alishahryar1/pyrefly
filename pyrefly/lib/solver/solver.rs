@@ -3935,6 +3935,7 @@ impl CallBoundary {
         CallContext {
             matched_argument: None,
             argument_side: ArgumentSide::default(),
+            inferring_constructor: false,
             argument: None,
             boundary: Some(self),
             immediate_int_checks: false,
@@ -4025,6 +4026,7 @@ impl Drop for CallBoundary {
 /// Recursive subset-checking context. Boundary ownership remains with `CallBoundary`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CallContext<'subset> {
+    pub(crate) inferring_constructor: bool,
     matched_argument: Option<MatchedArgument>,
     argument_side: ArgumentSide,
     /// Which argument of the call is being checked, when one is.

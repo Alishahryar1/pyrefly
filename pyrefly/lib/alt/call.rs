@@ -2316,6 +2316,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if !keywords.is_empty() {
             return None;
         }
+        if args.is_empty() {
+            return Some(self.heap.mk_concrete_tuple(Vec::new()));
+        }
         let [CallArg::Arg(arg)] = args else {
             return None;
         };
@@ -2324,6 +2327,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     fn tuple_constructor_arg_type_from_type(&self, ty: Type) -> Option<Type> {
+        if ty.is_known_empty_iterable() {
+            return Some(self.heap.mk_concrete_tuple(Vec::new()));
+        }
         match ty {
             Type::Tuple(tuple) => Some(self.heap.mk_tuple(tuple)),
             Type::ClassType(cls) => self.as_tuple(&cls).map(|tuple| self.heap.mk_tuple(tuple)),
