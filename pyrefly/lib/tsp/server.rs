@@ -19,6 +19,8 @@ use std::time::Instant;
 use lsp_server::ErrorCode;
 use lsp_server::RequestId;
 use lsp_server::ResponseError;
+use lsp_types::CancelNotification;
+use lsp_types::Id;
 use lsp_types::InitializeParams;
 use lsp_types::Request as _;
 use lsp_types::SemanticTokens;
@@ -48,11 +50,13 @@ use crate::commands::lsp::IndexingMode;
 use crate::lsp::non_wasm::connection::Connection;
 use crate::lsp::non_wasm::connection::MessageReader;
 use crate::lsp::non_wasm::initial_configuration::InitialConfigurationEvents;
+use crate::lsp::non_wasm::lsp::as_notification;
 use crate::lsp::non_wasm::lsp::new_response;
 use crate::lsp::non_wasm::protocol::Message;
 use crate::lsp::non_wasm::protocol::Notification;
 use crate::lsp::non_wasm::protocol::Request;
 use crate::lsp::non_wasm::protocol::Response;
+use crate::lsp::non_wasm::queue::CanceledRequests;
 use crate::lsp::non_wasm::queue::LspEvent;
 use crate::lsp::non_wasm::queue::QueuedEvent;
 use crate::lsp::non_wasm::server::ProcessEvent;
@@ -214,6 +218,7 @@ impl<T: TspInterface> TspServer<T> {
 struct TspConnection<T: TspInterface> {
     server: Arc<TspServer<T>>,
     response_sender: crossbeam_channel::Sender<Message>,
+    canceled_requests: Arc<CanceledRequests>,
 }
 
 impl<T: TspInterface> TspConnection<T> {
@@ -221,6 +226,7 @@ impl<T: TspInterface> TspConnection<T> {
         Self {
             server,
             response_sender,
+            canceled_requests: Arc::default(),
         }
     }
 }
@@ -457,11 +463,16 @@ impl<T: TspInterface> TspServer<T> {
                 || is_semantic_tokens_request(request)
                 || matches!(event.event(), LspEvent::TspExtraRequest { .. }))
         {
-            // The main loop records a cancellation from the main connection when it receives
-            // it. Extra connections do not forward cancellations.
-            if matches!(event.event(), LspEvent::LspRequest(_))
-                && canceled_requests.remove(&request.id)
-            {
+            // The main loop records the cancellations from the main connection, and each
+            // extra connection records its own.
+            let canceled = match event.event() {
+                LspEvent::LspRequest(_) => canceled_requests.remove(&request.id),
+                LspEvent::TspExtraRequest {
+                    canceled_requests, ..
+                } => canceled_requests.remove(&request.id),
+                _ => unreachable!("only requests reach this branch"),
+            };
+            if canceled {
                 telemetry_event.request_id = Some(request.id.to_string());
                 telemetry_event.cancel_reason = Some(TelemetryCancelReason::Client);
                 reply.send(Response::new_err(
@@ -746,6 +757,7 @@ impl<T: TspInterface> TspExtraConnection<T> {
                                             .send(LspEvent::TspExtraRequest {
                                                 request,
                                                 response_sender: self.response_sender.clone(),
+                                                canceled_requests: self.canceled_requests.clone(),
                                             })
                                             .is_err()
                                         {
@@ -754,7 +766,17 @@ impl<T: TspInterface> TspExtraConnection<T> {
                                     }
                                 }
                             }
-                            Message::Notification(_) | Message::Response(_) => {}
+                            Message::Notification(notification) => {
+                                if let Some(Ok(params)) =
+                                    as_notification::<CancelNotification>(&notification)
+                                {
+                                    self.canceled_requests.insert(match params.id {
+                                        Id::Int(id) => RequestId::from(id),
+                                        Id::String(id) => RequestId::from(id),
+                                    });
+                                }
+                            }
+                            Message::Response(_) => {}
                         }
                     }
                     _ => unreachable!(),
@@ -1005,5 +1027,170 @@ mod tests {
         assert!(IpcTransportNames::from_connection_request(&ipc_params(&[])).is_err());
         assert!(IpcTransportNames::from_connection_request(&ipc_params(&["reader", ""])).is_err());
         assert!(IpcTransportNames::from_connection_request(&ipc_params(&["a", "b", "c"])).is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod extra_connection_tests {
+    use std::io::BufReader;
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    use lsp_types::InitializeParams;
+    use pyrefly_util::telemetry::NoTelemetry;
+    use pyrefly_util::thread_pool::TEST_THREAD_COUNT;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::lsp::non_wasm::external_provider::NoExternalProvider;
+    use crate::lsp::non_wasm::protocol::read_lsp_message;
+    use crate::lsp::non_wasm::protocol::write_lsp_message;
+    use crate::lsp::non_wasm::queue::LspQueue;
+    use crate::lsp::non_wasm::server::Server;
+    use crate::lsp::non_wasm::workspace::ServerMode;
+
+    /// A request on an extra connection that is cancelled while it waits in the main
+    /// queue is answered on that connection as cancelled, only once, and is not
+    /// computed. No loop runs in this test, so the request stays in the queue just as
+    /// it would behind a main loop that is busy with other work.
+    #[test]
+    fn test_extra_connection_cancellation_of_waiting_request() {
+        let temp_dir = TempDir::new().unwrap();
+        let socket = temp_dir.path().join("extra.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let ((connection, _reader), _client) = Connection::memory();
+        let main_sender = connection.sender.clone();
+        let (lsp_server, _) = Server::new(
+            connection,
+            LspQueue::new(),
+            InitializeParams::default(),
+            false,
+            IndexingMode::None,
+            0,
+            false,
+            ServerMode::TypeServer,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Arc::new(NoExternalProvider),
+            None,
+            TEST_THREAD_COUNT,
+            Instant::now(),
+            None,
+        );
+        let server = TspServer::new(lsp_server);
+        let opened = server
+            .open_extra_connection(ConnectionRequestParams {
+                args: Some(vec![socket.to_str().unwrap().to_owned()]),
+                kind: ConnectionTransportKind::Ipc,
+                type_: "open".to_owned(),
+            })
+            .unwrap();
+        assert!(opened.success);
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut responses = Vec::new();
+        let read_response =
+            |reader: &mut BufReader<UnixStream>, responses: &mut Vec<(RequestId, Option<i32>)>| {
+                match read_lsp_message(reader).unwrap() {
+                    Some(Message::Response(response)) => {
+                        let id = response.id.clone();
+                        responses.push((response.id, response.error.map(|error| error.code)));
+                        Some(id)
+                    }
+                    Some(message) => panic!("expected a response, got {message:?}"),
+                    None => None,
+                }
+            };
+
+        let cancelled = RequestId::from(1);
+        write_lsp_message(
+            &mut stream,
+            Message::Request(Request {
+                id: cancelled.clone(),
+                method: "typeServer/getSnapshot".to_owned(),
+                params: json!(null),
+                activity_key: None,
+            }),
+        )
+        .unwrap();
+        let waiting = server.inner.lsp_queue().recv().unwrap();
+        write_lsp_message(
+            &mut stream,
+            Message::Notification(Notification {
+                method: "$/cancelRequest".to_owned(),
+                params: json!({"id": 1}),
+                activity_key: None,
+            }),
+        )
+        .unwrap();
+        // The connection handles its messages in order and answers this request
+        // itself, so once its answer arrives, the connection has the cancellation.
+        let marker = RequestId::from(2);
+        write_lsp_message(
+            &mut stream,
+            Message::Request(Request {
+                id: marker.clone(),
+                method: "typeServer/connection".to_owned(),
+                params: json!({"kind": "ipc", "type": "close", "args": []}),
+                activity_key: None,
+            }),
+        )
+        .unwrap();
+        while read_response(&mut reader, &mut responses) != Some(marker.clone()) {}
+
+        let LspEvent::TspExtraRequest {
+            response_sender, ..
+        } = waiting.event()
+        else {
+            panic!("expected the request from the extra connection");
+        };
+        let response_sender = response_sender.clone();
+        let (mut telemetry_event, _) = TelemetryEvent::new_dequeued(
+            TelemetryEventKind::LspEvent(waiting.describe()),
+            waiting.enqueued_at(),
+            server.inner.telemetry_state(),
+            QueueName::LspQueue,
+            0,
+        );
+        server
+            .process_event(
+                Reply(&response_sender),
+                Reply(&main_sender),
+                &mut TransactionManager::default(),
+                &mut HashSet::new(),
+                &NoTelemetry,
+                &mut telemetry_event,
+                false,
+                waiting,
+            )
+            .unwrap();
+        assert_eq!(
+            telemetry_event.cancel_reason.map(|reason| reason.as_str()),
+            Some("client"),
+            "the main loop should skip the cancelled request"
+        );
+        // Both ends must let go of the socket before reading finds its end.
+        drop(response_sender);
+        server.close_extra_connections();
+        stream.shutdown(Shutdown::Write).unwrap();
+        while read_response(&mut reader, &mut responses).is_some() {}
+
+        responses.sort_by_key(|(id, _)| id.to_string());
+        assert_eq!(
+            responses,
+            vec![
+                (cancelled, Some(ErrorCode::RequestCanceled as i32)),
+                (marker, Some(ErrorCode::InvalidRequest as i32)),
+            ]
+        );
     }
 }

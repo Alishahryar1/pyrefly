@@ -5,6 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -72,12 +74,29 @@ pub(crate) enum LspEvent {
     LspRequest(Request),
     /// A request from an extra TSP connection. It shares the main connection's
     /// queue so every TSP request is served by one loop, and carries the
-    /// channel its response goes back on.
+    /// channel its response goes back on and the cancellations its connection
+    /// has received.
     TspExtraRequest {
         request: Request,
         response_sender: Sender<Message>,
+        canceled_requests: Arc<CanceledRequests>,
     },
     Exit,
+}
+
+/// The IDs of the requests whose cancellation a connection has received.
+#[derive(Default)]
+pub(crate) struct CanceledRequests(Mutex<HashSet<RequestId>>);
+
+impl CanceledRequests {
+    pub(crate) fn insert(&self, id: RequestId) {
+        self.0.lock().insert(id);
+    }
+
+    /// Return whether the request was cancelled, and forget its cancellation.
+    pub(crate) fn remove(&self, id: &RequestId) -> bool {
+        self.0.lock().remove(id)
+    }
 }
 
 /// An LSP event with the identity and enqueue time from its first queue entry.
