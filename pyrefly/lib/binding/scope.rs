@@ -4830,36 +4830,23 @@ impl Scopes {
         matches!(self.current().kind, ScopeKind::Comprehension)
     }
 
-    /// Track a narrow for a name in the current flow. This should result from options
-    /// that only narrow an existing value, not operations that assign a new value at runtime.
-    ///
-    /// A caller of this function promises to create a binding for `idx`.
-    pub(crate) fn narrow_in_current_flow(&mut self, name: Hashed<&Name>, idx: Idx<Key>) {
-        let in_loop = self.loop_depth() != 0;
-        self.current_mut().update_flow(name, |info| {
-            Some(match info {
-                None => FlowInfo::new_narrow(idx),
-                Some(info) => info.updated_narrow(idx, in_loop),
-            })
-        });
+    /// The entry of `name` in the current flow after its narrow `idx`. A narrow should result from
+    /// an operation that only narrows an existing value, not one that assigns a new value at
+    /// runtime.
+    fn narrowed_entry(&self, name: Hashed<&Name>, idx: Idx<Key>) -> FlowInfo {
+        match self.current().flow_info(name) {
+            None => FlowInfo::new_narrow(idx),
+            Some(info) => info.updated_narrow(idx, self.loop_depth() != 0),
+        }
     }
 
-    /// Track a write to an attribute or item of a name in the current flow: an assignment, a `del`,
-    /// or a binding that forgets the narrows of some of them. The write narrows the name to its
-    /// binding `idx` and joins the name's facet writes.
-    ///
-    /// A caller of this function promises to create a binding for `idx`.
-    pub(crate) fn write_facet_in_current_flow(&mut self, name: Hashed<&Name>, idx: Idx<Key>) {
-        let in_loop = self.loop_depth() != 0;
-        let facet_writes = &mut self.facet_writes;
-        self.scopes.last_mut().scope.update_flow(name, |info| {
-            let mut info = match info {
-                None => FlowInfo::new_narrow(idx),
-                Some(info) => info.updated_narrow(idx, in_loop),
-            };
-            info.facet_writes = Some(facet_writes.push(idx, info.facet_writes));
-            Some(info)
-        });
+    /// The entry of `name` in the current flow after a write `idx` to one of its attributes or
+    /// items: an assignment, a `del`, or a binding that forgets the narrows of some of them. The
+    /// write narrows the name to its binding and joins the name's facet writes.
+    fn facet_written_entry(&mut self, name: Hashed<&Name>, idx: Idx<Key>) -> FlowInfo {
+        let mut info = self.narrowed_entry(name, idx);
+        info.facet_writes = Some(self.facet_writes.push(idx, info.facet_writes));
+        info
     }
 
     /// Build additional operations from relationships valid at their creation sites.
@@ -7138,6 +7125,27 @@ impl PhiKey {
 }
 
 impl<'a> BindingsBuilder<'a> {
+    /// Track the narrow `idx` of `name` in the current flow (see `Scopes::narrowed_entry`). A
+    /// caller promises to create a binding for `idx`.
+    pub(crate) fn narrow_in_current_flow(&mut self, name: Hashed<&Name>, idx: Idx<Key>) {
+        let info = self.scopes.narrowed_entry(name, idx);
+        self.write_chain_entry(name, info);
+    }
+
+    /// Track the write `idx` to an attribute or item of `name` in the current flow (see
+    /// `Scopes::facet_written_entry`). A caller promises to create a binding for `idx`.
+    pub(crate) fn write_facet_in_current_flow(&mut self, name: Hashed<&Name>, idx: Idx<Key>) {
+        let info = self.scopes.facet_written_entry(name, idx);
+        self.write_chain_entry(name, info);
+    }
+
+    /// Install the entry produced by a narrow, a facet write or a merge.
+    fn write_chain_entry(&mut self, name: Hashed<&Name>, info: FlowInfo) {
+        let flow = &mut self.scopes.current_mut().flow;
+        let id = flow.intern(name);
+        flow.write(id, Some(info));
+    }
+
     /// Build initialization facts once the branches and their assignments have been merged.
     pub(crate) fn add_guarded_initializations(&mut self, branches: Vec<GuardedBranch>) {
         for branch in branches {
@@ -7820,8 +7828,7 @@ impl<'a> BindingsBuilder<'a> {
                 label,
             );
             let merged = self.flow_idx_key(&name, merged);
-            self.scopes
-                .narrow_in_current_flow(Hashed::new(&name), merged);
+            self.narrow_in_current_flow(Hashed::new(&name), merged);
         }
     }
 
@@ -8986,7 +8993,7 @@ impl<'a> BindingsBuilder<'a> {
                 None => merged,
             };
             if !v.as_ref().is_some_and(|v| merged.is_unchanged_from(v)) {
-                self.scopes.current_mut().flow.write(id, Some(merged));
+                self.write_chain_entry(Hashed::new(&name), merged);
             }
         }
     }
@@ -10061,8 +10068,7 @@ impl<'a> BindingsBuilder<'a> {
         scope.flow.facts = delta.facts;
         let cleared = self.take_finally_changes(changed, writes, range, path);
         for (name, idx) in cleared {
-            self.scopes
-                .write_facet_in_current_flow(Hashed::new(&name), idx);
+            self.write_facet_in_current_flow(Hashed::new(&name), idx);
         }
         record(&mut self.scopes);
         self.scopes.restore(checkpoint);
@@ -10217,8 +10223,7 @@ impl<'a> BindingsBuilder<'a> {
                     }
                     let cleared = self.take_finally_changes(&changed, writes, range, path);
                     for (name, idx) in cleared {
-                        self.scopes
-                            .write_facet_in_current_flow(Hashed::new(&name), idx);
+                        self.write_facet_in_current_flow(Hashed::new(&name), idx);
                     }
                     self.scopes.raise_point(Op::Reraise);
                 }
@@ -10251,8 +10256,7 @@ impl<'a> BindingsBuilder<'a> {
         };
         flow.release(mark);
         for (name, idx) in cleared {
-            self.scopes
-                .write_facet_in_current_flow(Hashed::new(&name), idx);
+            self.write_facet_in_current_flow(Hashed::new(&name), idx);
         }
     }
 

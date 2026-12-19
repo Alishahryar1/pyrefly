@@ -3012,7 +3012,7 @@ impl<'a> BindingsBuilder<'a> {
                     && let narrow_idx = self.flow_idx_key(&name, narrow_idx)
                     && self.narrows_by_type_guards(narrow_idx)
                 {
-                    self.scopes.narrow_in_current_flow(hashed_name, narrow_idx);
+                    self.narrow_in_current_flow(hashed_name, narrow_idx);
                 }
             }
         }
@@ -4064,7 +4064,7 @@ impl<'a> BindingsBuilder<'a> {
                     Key::Narrow(Box::new((name.into_key().clone(), *op_range, use_location))),
                     Binding::Narrow(initial_idx, Box::new(op.clone()), use_location),
                 );
-                self.scopes.narrow_in_current_flow(name, narrowed_idx);
+                self.narrow_in_current_flow(name, narrowed_idx);
             }
         }
     }

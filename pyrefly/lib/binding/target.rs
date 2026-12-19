@@ -235,7 +235,7 @@ impl<'a> BindingsBuilder<'a> {
             NameReadInfo::ImplicitImport { .. } | NameReadInfo::NotFound => false,
         };
         if name_is_defined {
-            self.scopes.write_facet_in_current_flow(name, idx);
+            self.write_facet_in_current_flow(name, idx);
         }
     }
 
