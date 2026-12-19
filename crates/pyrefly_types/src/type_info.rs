@@ -502,6 +502,11 @@ impl TypeInfo {
         }
     }
 
+    /// Whether a join can keep this field, including a nested narrowing without a root type.
+    pub fn has_facet(&self, facet: &FacetKind) -> bool {
+        self.get_at_facet(facet).is_some()
+    }
+
     fn get_at_facet(&self, facet: &FacetKind) -> Option<&NarrowedFacet> {
         if let Some(narrowed_facets) = &self.facets {
             narrowed_facets.get(facet)

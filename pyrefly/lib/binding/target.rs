@@ -294,6 +294,7 @@ impl<'a> BindingsBuilder<'a> {
         let idx = self.insert_binding_current(
             user,
             Binding::AssignToAttribute(Box::new(AssignToAttribute {
+                effect: None,
                 attr,
                 value: Box::new(value.clone()),
                 // An augmented assignment reads the attribute first, so it never initializes it.

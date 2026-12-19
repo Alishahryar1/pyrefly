@@ -87,7 +87,6 @@ use pyrefly_util::visit::Visit;
 use pyrefly_util::visit::VisitMut;
 use ruff_python_ast::BoolOp;
 use ruff_python_ast::Expr;
-use ruff_python_ast::ExprAttribute;
 use ruff_python_ast::ExprBinOp;
 use ruff_python_ast::ExprBoolOp;
 use ruff_python_ast::ExprCall;
@@ -141,6 +140,7 @@ use crate::binding::binding::AnnAssignHasValue;
 use crate::binding::binding::AnnotationStyle;
 use crate::binding::binding::AnnotationTarget;
 use crate::binding::binding::AnnotationWithTarget;
+use crate::binding::binding::AssignToAttribute;
 use crate::binding::binding::AttrsSpecifier;
 use crate::binding::binding::Binding;
 use crate::binding::binding::BindingAnnotation;
@@ -7739,21 +7739,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if ks.len() == 1 {
             self.get_idx(*ks.first().unwrap()).clone()
         } else {
-            let type_infos = ks
-                .iter()
-                .filter_map(|k| {
-                    let t = self.get_idx(*k);
-                    // Filter out all `@overload`-decorated types except the one that
-                    // accumulates all signatures into a Type::Overload.
-                    if !matches!(t.ty(), Type::Function(_) | Type::Forall(_))
-                        || !t.ty().is_overload()
-                    {
-                        Some(t.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>();
+            let type_infos = if let Some(effects) = &phi.effects {
+                self.loop_field_answers(phi.entering, effects)
+            } else {
+                ks.iter()
+                    .filter_map(|k| {
+                        let t = self.get_idx(*k);
+                        // Filter out all `@overload`-decorated types except the one that
+                        // accumulates all signatures into a Type::Overload.
+                        if !matches!(t.ty(), Type::Function(_) | Type::Forall(_))
+                            || !t.ty().is_overload()
+                        {
+                            Some(t.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
             let union_types = |ts| widen_loop_tuples(self.unions(ts), self, self.heap);
             if let Some(written_facets) = phi.written_facets {
                 // Every back edge keeps the value entering the loop, so the phi narrows it.
@@ -7775,35 +7778,67 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Handle `Binding::AssignToAttribute` in binding_to_type_info.
-    /// The `#[inline(never)]` annotation is intentional to reduce stack frame size.
+    /// A field absent on entry cannot survive a join with the zero-iteration path.
+    /// Read only the last store of each field that can survive. The ordinary bindings still
+    /// check all the stores and retain the intermediate states for reads and exceptional exits.
+    #[inline(never)]
+    fn loop_field_answers(
+        &self,
+        entering: Idx<Key>,
+        effects: &[(Name, Idx<Key>)],
+    ) -> Vec<TypeInfo> {
+        let entering = self.get_idx(entering);
+        let mut back = entering.clone();
+        for (field, key) in effects {
+            let facet = FacetKind::Attribute(field.clone());
+            if entering.has_facet(&facet) {
+                let ty = self.get_idx(*key).type_at_facet(&facet).cloned();
+                back.update_for_assignment(&Vec1::new(facet), ty);
+            }
+        }
+        vec![back, entering.clone()]
+    }
+
+    /// A store reads its actual receiver even if the loop head has already checked the RHS.
     #[inline(never)]
     fn binding_to_type_info_assign_to_attribute(
         &self,
-        attr: &ExprAttribute,
-        got: &ExprOrBinding,
-        allow_assign_to_final: bool,
+        store: &AssignToAttribute,
         errors: &ErrorCollector,
     ) -> TypeInfo {
-        // NOTE: Deterministic pinning of placeholder types based on first use relies on an
-        // invariant: if `got` is used in the binding for a class field, we must always solve
-        // that `ClassField` binding *before* analyzing `got`.
-        //
-        // This should be the case since contextual typing requires working out the class field
-        // type information first, but is difficult to see from a skim.
+        let attr = &store.attr;
+        // Resolve the field before the RHS: a class field can pin its first use here.
         let base = self.expr_infer(&attr.value, errors);
-        self.check_private_module_attribute_access(&base, &attr.attr, errors);
+        let narrowed = match store.effect {
+            Some(effect) => self
+                .get_idx(effect)
+                .type_at_facet(&FacetKind::Attribute(attr.attr.id.clone()))
+                .cloned(),
+            None => self.check_attribute_effect(&base, store, errors),
+        };
+        self.type_info_after_facet_store(&Expr::Attribute(attr.clone()), narrowed)
+    }
+
+    #[inline(never)]
+    fn check_attribute_effect(
+        &self,
+        base: &Type,
+        store: &AssignToAttribute,
+        errors: &ErrorCollector,
+    ) -> Option<Type> {
+        let attr = &store.attr;
+        self.check_private_module_attribute_access(base, &attr.attr, errors);
         self.record_attribute_definition_index(
-            &base,
+            base,
             &attr.attr.id,
             attr.attr.range,
             AttributeReferenceKind::Textual,
         );
         let res = self.check_assign_to_attribute_and_infer_narrow(
-            &base,
+            base,
             &attr.attr.id,
-            got,
-            allow_assign_to_final,
+            &store.value,
+            store.allow_assign_to_final,
             attr.range,
             errors,
         );
@@ -7811,7 +7846,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if let Some(ty) = &res.target_type {
             self.record_type_trace(attr.range, ty);
         }
-        self.type_info_after_facet_store(&Expr::Attribute(attr.clone()), res.narrowed)
+        res.narrowed
     }
 
     /// The value of the name that a store to the facet `target`, an attribute or an item, goes
@@ -8063,12 +8098,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.binding_to_type_info_name_assign(binding, x.expr.as_ref(), errors)
                 }
             }
-            Binding::AssignToAttribute(x) => self.binding_to_type_info_assign_to_attribute(
-                &x.attr,
-                &x.value,
-                x.allow_assign_to_final,
-                errors,
-            ),
+            Binding::AttributeEffect(store, receiver) => {
+                self.attribute_effect(*store, *receiver, errors)
+            }
+            Binding::AssignToAttribute(x) => {
+                self.binding_to_type_info_assign_to_attribute(x, errors)
+            }
             Binding::AssignToSubscript(x) => {
                 self.binding_to_type_info_assign_to_subscript(&x.0, &x.1, errors)
             }
@@ -8080,6 +8115,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 TypeInfo::of_ty(self.binding_to_type(binding, errors))
             }
         }
+    }
+
+    #[inline(never)]
+    fn attribute_effect(
+        &self,
+        store: Idx<Key>,
+        receiver: Idx<Key>,
+        errors: &ErrorCollector,
+    ) -> TypeInfo {
+        let Binding::AssignToAttribute(x) = self.bindings().get(store) else {
+            unreachable!("an attribute effect belongs to a direct attribute assignment")
+        };
+        let base = self.get_idx(receiver).ty().clone();
+        let narrowed = self.check_attribute_effect(&base, x, errors);
+        let mut result = TypeInfo::of_ty(base);
+        result.update_for_assignment(
+            &Vec1::new(FacetKind::Attribute(x.attr.attr.id.clone())),
+            narrowed,
+        );
+        result
     }
 
     fn populate_dict_literal_facets(
@@ -8564,6 +8619,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             | Binding::LoopPhi(..)
             | Binding::Gated(..)
             | Binding::Narrow(..)
+            | Binding::AttributeEffect(..)
             | Binding::AssignToAttribute(..)
             | Binding::AssignToSubscript(..)
             | Binding::Delete(..)

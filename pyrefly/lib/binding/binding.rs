@@ -929,6 +929,8 @@ pub(crate) enum Key {
     MutableCapture(ShortIdentifier),
     /// I am a name with possible attribute/subscript narrowing coming from an assignment at this location.
     FacetAssign(ShortIdentifier),
+    /// A checked attribute write, independent of the other fields its receiver carries.
+    AttributeEffect(ShortIdentifier),
     /// I am a name on a path out of the `finally` body of the `try` statement at this location,
     /// which assigned some of its attributes or items: the path that reached the end of the
     /// statement, or the n-th that left it early.
@@ -1045,7 +1047,7 @@ impl Ranged for Key {
             Self::OverlayImport(x) => x.1,
             Self::Definition(x) => x.range(),
             Self::MutableCapture(x) => x.range(),
-            Self::FacetAssign(x) => x.range(),
+            Self::FacetAssign(x) | Self::AttributeEffect(x) => x.range(),
             Self::FinallyFacets(x) => x.1,
             Self::LoopBackEdge(x) => x.1,
             Self::LoopUnset(x) => *x,
@@ -1100,6 +1102,7 @@ impl DisplayWith<Module> for Key {
             Self::UpstreamExport(n) => write!(f, "Key::UpstreamExport({n})"),
             Self::Definition(x) => write!(f, "Key::Definition({})", short(ctx, *x)),
             Self::MutableCapture(x) => write!(f, "Key::MutableCapture({})", short(ctx, *x)),
+            Self::AttributeEffect(x) => write!(f, "Key::AttributeEffect({})", short(ctx, *x)),
             Self::FacetAssign(x) => write!(f, "Key::FacetAssign({})", short(ctx, *x)),
             Self::LoopUnset(x) => write!(f, "Key::LoopUnset({})", ctx.display(x)),
             Self::FinallyFacets(x) => {
@@ -2712,6 +2715,8 @@ pub(crate) enum FirstUse {
 /// A phi node for a name defined above a loop that the loop may reassign.
 #[derive(Clone, Debug)]
 pub(crate) struct LoopPhi {
+    /// On a back edge consisting solely of direct attribute stores, the last write to each field.
+    pub(crate) effects: Option<Box<[(Name, Idx<Key>)]>>,
     /// The type from above the loop.
     pub(crate) prior: Idx<Key>,
     /// The value entering the loop, one of `branches`, which the solver starts from when the
@@ -2856,6 +2861,8 @@ pub(crate) struct TypeAliasRefBinding {
 /// Data for assigning to an attribute.
 #[derive(Clone, Debug)]
 pub(crate) struct AssignToAttribute {
+    /// When the write contributes independently to a loop head, share its check with the head.
+    pub(crate) effect: Option<Idx<Key>>,
     pub(crate) attr: ExprAttribute,
     pub(crate) value: Box<ExprOrBinding>,
     /// `Final` fields may be assigned inside `__init__`
@@ -3244,6 +3251,8 @@ pub(crate) enum Binding {
     /// The result of assigning to an attribute. This operation cannot change the *type* of the
     /// name to which we are assigning, but it *can* change the live attribute narrows.
     AssignToAttribute(Box<AssignToAttribute>),
+    /// The store and its receiver before the loop. Only the single assigned field is returned.
+    AttributeEffect(Idx<Key>, Idx<Key>),
     /// The result of assigning to a subscript, used for narrowing.
     AssignToSubscript(Box<(ExprSubscript, Box<ExprOrBinding>)>),
     /// A placeholder binding, used to force the solving of some other `K::Value` (for
@@ -3566,6 +3575,12 @@ impl DisplayWith<Bindings> for Binding {
                 }
                 SuperStyle::Any => write!(f, "SuperInstance::Any"),
             },
+            Self::AttributeEffect(store, receiver) => write!(
+                f,
+                "AttributeEffect({}, {})",
+                ctx.display(*store),
+                ctx.display(*receiver)
+            ),
             Self::AssignToAttribute(x) => {
                 write!(
                     f,
@@ -3743,6 +3758,7 @@ impl Binding {
             | Binding::TypeLevelLambdaParameter(..)
             | Binding::FunctionParameter(..)
             | Binding::SuperInstance(..)
+            | Binding::AttributeEffect(..)
             | Binding::AssignToAttribute(..)
             | Binding::AssignToSubscript(..)
             | Binding::UsageLink(..)
@@ -3830,6 +3846,7 @@ impl Binding {
             | Binding::PatternMatchClassPositional(_)
             | Binding::PatternMatchClassKeyword(_)
             | Binding::SuperInstance(_)
+            | Binding::AttributeEffect(..)
             | Binding::AssignToAttribute(_)
             | Binding::UsageLink(_)
             | Binding::AssignToSubscript(_)

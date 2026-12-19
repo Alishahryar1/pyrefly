@@ -209,6 +209,7 @@ impl Bindings {
             Binding::Forward(_)
             | Binding::PromoteForward(_)
             | Binding::ForwardToFirstUse(_)
+            | Binding::AttributeEffect(..)
             | Binding::AssignToAttribute(..)
             | Binding::AssignToSubscript(..)
             | Binding::Delete(_)

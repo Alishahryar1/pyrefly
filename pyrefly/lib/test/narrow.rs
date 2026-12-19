@@ -7,8 +7,36 @@
 
 use std::fmt::Write;
 
+use crate::binding::binding::Key;
+use crate::state::require::Require;
 use crate::test::util::TestEnv;
+use crate::test::util::mk_multi_file_state;
 use crate::testcase;
+
+#[test]
+fn test_short_loops_keep_direct_stores() {
+    let code = r#"
+class Foo:
+    a: int = 0
+    b: int = 0
+
+def f(x: Foo, values: list[int]) -> int:
+    x.a = 0
+    x.b = 0
+    for n in values:
+        x.b = x.a
+        x.a = x.b + n
+    return x.a
+"#;
+    let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, true);
+    let answers = state.transaction().get_answers(&handles["main"]).unwrap();
+    let bindings = answers.bindings();
+    assert!(
+        !bindings
+            .keys::<Key>()
+            .any(|idx| matches!(bindings.idx_to_key(idx), Key::AttributeEffect(_)))
+    );
+}
 
 testcase!(
     test_is,

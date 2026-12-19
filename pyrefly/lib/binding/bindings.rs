@@ -3341,7 +3341,18 @@ impl<'a> BindingsBuilder<'a> {
                     if matches!(first_use, FirstUse::Undetermined)
                         && let Some(current_idx) = deferred.usage.current_idx()
                     {
-                        self.mark_first_use(def_idx, current_idx);
+                        // Partial answers are visible in the frame that checks the RHS. The
+                        // receiver itself is still read in the original assignment's frame.
+                        let owner = match self.idx_to_binding(current_idx) {
+                            Some(Binding::AssignToAttribute(store))
+                                if let Some(effect) = store.effect
+                                    && !store.attr.value.range().contains_range(read_range) =>
+                            {
+                                effect
+                            }
+                            _ => current_idx,
+                        };
+                        self.mark_first_use(def_idx, owner);
                     }
                 }
                 // Non-pinning reads leave first_use as Undetermined so that the next
@@ -4111,6 +4122,11 @@ impl<'a> BindingsBuilder<'a> {
                 before_narrowing,
             })),
         )
+    }
+
+    /// A contextual lambda must be solved and published by its original owner.
+    pub(super) fn owns_lambda_parameters(&self, owner: Idx<Key>) -> bool {
+        self.owned_lambda_params.contains_key(&owner)
     }
 
     pub(crate) fn bind_lambda_param(&mut self, name: &Identifier, kind: LambdaKind, usage: &Usage) {

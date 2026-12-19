@@ -1294,6 +1294,28 @@ fn constructor_dispatch(c: &mut Criterion) {
     );
 }
 
+/// The fields depend on one another, so splitting the stores would only add work.
+fn loop_carried(c: &mut Criterion) {
+    for errors in [false, true] {
+        let operand = if errors { "'s'" } else { "n" };
+        let functions = joined(500, "\n", |i| {
+            format!(
+                "def f{i}(x: Foo, values: list[int]) -> int:\n    x.a = 0\n    x.b = 0\n    for n in values:\n        x.b = x.a\n        x.a = x.b + {operand}\n    return x.a\n"
+            )
+        });
+        measure(
+            c,
+            if errors {
+                "loop_carried_erroring"
+            } else {
+                "loop_carried"
+            },
+            format!("class Foo:\n    a: int = 0\n    b: int = 0\n{functions}"),
+            if errors { 500 } else { 0 },
+        );
+    }
+}
+
 /// At the loop head, `x.a` settles before the stores that carry it through the body.
 /// They all use the current value on the last pass, including any ill-typed stores.
 fn loop_convergence(c: &mut Criterion) {
@@ -2161,6 +2183,7 @@ criterion_group!(
     method_name_collision,
     constructor_dispatch,
     pandas_method_dispatch,
+    loop_carried,
     loop_convergence,
     return_inference,
     numeric_library,

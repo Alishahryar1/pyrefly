@@ -7836,6 +7836,78 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
+    /// If a back edge changes only fields, each field is determined by its last store. Follow
+    /// the actual receiver reads so a merge, rebinding or narrow stops the projection.
+    fn loop_attribute_effects(
+        &mut self,
+        name: &Name,
+        head: Idx<Key>,
+        entering: Idx<Key>,
+        branches: &SmallSet<Idx<Key>>,
+        writes: &SmallSet<Idx<Key>>,
+    ) -> Option<Box<[(Name, Idx<Key>)]>> {
+        // Short chains already fit in one stretch. Splitting each of their fields into a
+        // separate calculation can be pure overhead when the writes read each other.
+        if writes.len() < MAX_FLOW_NARROW_DEPTH
+            || branches.len() != 2
+            || !branches.contains(&entering)
+        {
+            return None;
+        }
+        let mut cursor = *branches.iter().find(|idx| **idx != entering)?;
+        let mut last = SmallMap::new();
+        let mut count = 0;
+        while cursor != head {
+            match self.idx_to_binding(cursor)? {
+                Binding::FlowCheckpoint(checkpoint) => cursor = checkpoint.target,
+                Binding::AssignToAttribute(store)
+                    if writes.contains(&cursor) && store.effect.is_none() =>
+                {
+                    let Expr::Name(base) = store.attr.value.as_ref() else {
+                        return None;
+                    };
+                    let ExprOrBinding::Expr(_) = &*store.value else {
+                        return None;
+                    };
+                    if base.id != *name || count == writes.len() {
+                        return None;
+                    }
+                    count += 1;
+                    let read = ShortIdentifier::expr_name(base);
+                    if !last.contains_key(&store.attr.attr.id) {
+                        if self.owns_lambda_parameters(cursor) {
+                            return None;
+                        }
+                        last.insert(store.attr.attr.id.clone(), (read, cursor));
+                    }
+                    cursor = self.keys_at_name_read(read)?.0;
+                }
+                _ => return None,
+            }
+        }
+        // The reads must account for the entire back edge. In particular, do not project
+        // across a restart that discarded a prefix of the chain.
+        if count != writes.len() {
+            return None;
+        }
+        Some(
+            last.into_iter()
+                .map(|(field, (read, idx))| {
+                    let key = self.insert_binding(
+                        Key::AttributeEffect(read),
+                        Binding::AttributeEffect(idx, entering),
+                    );
+                    let Some(Binding::AssignToAttribute(store)) = self.idx_to_binding_mut(idx)
+                    else {
+                        unreachable!("only direct attribute stores contribute effects")
+                    };
+                    store.effect = Some(key);
+                    (field, key)
+                })
+                .collect(),
+        )
+    }
+
     /// The idx holding the merged type, given the idxs of the branch types, the writes to the
     /// name's attributes and items that the branches made since the merge's base, for each branch,
     /// its idx and its path in the merge's label `label`, and, for a loop's merge, the loop prior
@@ -7890,9 +7962,20 @@ impl<'a> BindingsBuilder<'a> {
                         .into_iter()
                         .map(|idx| self.flow_idx_key(name, idx))
                         .collect();
+                    let entering = self.flow_idx_key(name, entering);
+                    let effects = written_facets.and_then(|_| {
+                        self.loop_attribute_effects(
+                            name,
+                            phi_idx,
+                            entering,
+                            &branches,
+                            facet_writes,
+                        )
+                    });
                     Binding::LoopPhi(Box::new(LoopPhi {
+                        effects,
                         prior,
-                        entering: self.flow_idx_key(name, entering),
+                        entering,
                         branches,
                         written_facets,
                     }))
