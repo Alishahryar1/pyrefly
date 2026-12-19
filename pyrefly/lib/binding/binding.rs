@@ -973,6 +973,9 @@ pub(crate) enum Key {
     MatchSubject(TextRange),
     /// I am the result of joining several branches.
     Phi(Box<(Name, TextRange)>),
+    /// I am a checkpoint of a long chain of narrows and merges of a name, after the narrow with
+    /// this key and at its range (see `Binding::FlowCheckpoint`).
+    FlowCheckpoint(Box<(Idx<Key>, TextRange)>),
     /// I am the result of narrowing a type. The two ranges are the range at which the operation is
     /// defined and the one at which it is used. For example, in:
     ///   if x is None:
@@ -1051,6 +1054,7 @@ impl Ranged for Key {
             Self::ReturnType(x) => x.range(),
             Self::ComputedRead(x) => x.range(),
             Self::PromotedRead(x) => x.1,
+            Self::FlowCheckpoint(x) => x.1,
             Self::Anon(r) => *r,
             Self::InvalidTarget(r) => *r,
             Self::StmtExpr(r) => *r,
@@ -1117,6 +1121,9 @@ impl DisplayWith<Module> for Key {
             Self::ComputedRead(x) => write!(f, "Key::ComputedRead({})", short(ctx, *x)),
             Self::PromotedRead(x) => {
                 write!(f, "Key::PromotedRead({:?} {})", x.0, ctx.display(&x.1))
+            }
+            Self::FlowCheckpoint(x) => {
+                write!(f, "Key::FlowCheckpoint({:?} {})", x.0, ctx.display(&x.1))
             }
             Self::Anon(r) => write!(f, "Key::Anon({})", ctx.display(r)),
             Self::InvalidTarget(r) => write!(f, "Key::InvalidTarget({})", ctx.display(r)),
@@ -1484,6 +1491,19 @@ pub(crate) struct MatchCaseNegations {
     /// The match subject before `op` applies, so diagnostics can name it when
     /// `op` has already reduced the case subject to `Never`.
     pub(crate) declared_subject_idx: Idx<Key>,
+}
+
+/// A checkpoint of a long chain of narrows and merges of a name (see `Binding::FlowCheckpoint`).
+#[derive(Clone, Debug)]
+pub(crate) struct FlowCheckpoint {
+    /// The chain's newest narrow, whose answer the checkpoint has.
+    pub(crate) target: Idx<Key>,
+    /// The checkpoints that the paths back from `target` reach first.
+    pub(crate) previous: Box<[Idx<Key>]>,
+    /// How far the walk to the binding that a read starts from before narrowing gets from
+    /// `target` with the bindings that existed when the binder made the checkpoint (see
+    /// `Binding::before_narrowing_step`), which spares walking the chain on every read.
+    pub(crate) before_narrowing: Idx<Key>,
 }
 
 #[derive(Clone, Debug)]
@@ -3124,6 +3144,11 @@ pub(crate) enum Binding {
     ClassDef(Idx<KeyClass>, Box<[Idx<KeyDecorator>]>),
     /// A forward reference to another binding.
     Forward(Idx<Key>),
+    /// A checkpoint of a long chain of narrows and merges of a name: a forward reference to the
+    /// chain's newest narrow. Solving it solves the checkpoints it names first, so that solving the
+    /// end of a long chain recurses through at most one stretch of narrows and merges at a time
+    /// (see `MAX_FLOW_NARROW_DEPTH`).
+    FlowCheckpoint(Box<FlowCheckpoint>),
     /// A definition boundary for a capture pattern. It forwards type information during solving,
     /// but origin and definition lookups must not follow it through to the matched subject.
     PatternCapture(Idx<Key>),
@@ -3402,6 +3427,14 @@ impl DisplayWith<Bindings> for Binding {
             }
             Self::ClassDef(x, _) => write!(f, "ClassDef({})", ctx.display(*x)),
             Self::Forward(k) => write!(f, "Forward({})", ctx.display(*k)),
+            Self::FlowCheckpoint(checkpoint) => {
+                write!(f, "FlowCheckpoint({}", ctx.display(checkpoint.target))?;
+                for (i, previous) in checkpoint.previous.iter().enumerate() {
+                    let separator = if i == 0 { " after " } else { ", " };
+                    write!(f, "{separator}{}", ctx.display(*previous))?;
+                }
+                write!(f, ")")
+            }
             Self::PatternCapture(k) => write!(f, "PatternCapture({})", ctx.display(*k)),
             Self::PromoteForward(k) => write!(f, "PromoteForward({})", ctx.display(*k)),
             Self::ForwardToFirstUse(k) => {
@@ -3642,17 +3675,30 @@ impl Binding {
         }))
     }
 
-    /// The key that this binding takes its value from, if it forwards one. A `Forward` has that
-    /// key's answer, a `PromoteForward` has it with implicit literals promoted, and a
-    /// `ForwardToFirstUse` has it once the first use has pinned it, and the provisional answer
-    /// before. Walkers that look for where a value comes from follow it, so that they all see
-    /// through every kind of forward. A `PatternCapture` is not one: origin and definition lookups
-    /// stop at it.
+    /// The next step of the walk from a read to the binding it starts from before narrowing: the
+    /// binding that a narrow, or a join of narrows of one base, narrows; the key a forward takes its
+    /// value from; and from a checkpoint, as far as the binder walked when it made it. The binder's
+    /// and the solver's walks share it, so they agree on where a read starts.
+    pub(crate) fn before_narrowing_step(&self) -> Option<Idx<Key>> {
+        match self {
+            Binding::FlowCheckpoint(checkpoint) => Some(checkpoint.before_narrowing),
+            Binding::Narrow(next, ..) | Binding::Phi(JoinStyle::NarrowOf(next), ..) => Some(*next),
+            binding => binding.forward_target(),
+        }
+    }
+
+    /// The key that this binding takes its value from, if it forwards one. A `Forward` and a
+    /// `FlowCheckpoint` have that key's answer, a `PromoteForward` has it with implicit literals
+    /// promoted, and a `ForwardToFirstUse` has it once the first use has pinned it, and the
+    /// provisional answer before. Walkers that look for where a value comes from follow it, so
+    /// that they all see through every kind of forward. A `PatternCapture` is not one: origin and
+    /// definition lookups stop at it.
     pub(crate) fn forward_target(&self) -> Option<Idx<Key>> {
         match self {
             Binding::Forward(target)
             | Binding::PromoteForward(target)
             | Binding::ForwardToFirstUse(target) => Some(*target),
+            Binding::FlowCheckpoint(checkpoint) => Some(checkpoint.target),
             Binding::Expr(..)
             | Binding::StmtExpr(..)
             | Binding::MultiTargetAssign(..)
@@ -3774,6 +3820,7 @@ impl Binding {
             | Binding::None
             | Binding::Any(_)
             | Binding::Forward(_)
+            | Binding::FlowCheckpoint(..)
             | Binding::PromoteForward(_)
             | Binding::ForwardToFirstUse(_)
             | Binding::Phi(..)

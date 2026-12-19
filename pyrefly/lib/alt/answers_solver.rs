@@ -1123,6 +1123,16 @@ impl CalcStack {
             .is_some_and(|scc| scc.iterative.iteration <= 1)
     }
 
+    /// Whether `target` is a member of the top SCC whose calculation has started in the current
+    /// iteration.
+    fn is_started_iteration_member(&self, target: &CalcId) -> bool {
+        self.scc_stack
+            .borrow()
+            .last()
+            .and_then(|scc| scc.node_state.get(target))
+            .is_some_and(|state| !matches!(state, SccNodeState::Fresh))
+    }
+
     /// Get the lightweight summary of a target's iteration node state in
     /// the top SCC.
     ///
@@ -3052,6 +3062,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.force_idx(idx).0
     }
 
+    /// Whether the answer for `idx` is published, or `idx` is a member of the SCC being solved whose
+    /// calculation has started in the current iteration.
+    pub(crate) fn is_solved_or_started(&self, idx: Idx<Key>) -> bool {
+        self.current().get_idx(idx).is_some()
+            || self.stack().is_started_iteration_member(&CalcId(
+                self.answers.handle().dupe(),
+                Key::to_anyidx(idx),
+            ))
+    }
+
     /// Calculate `idx` and report whether the returned answer is the one
     /// published in its result slot.
     ///
@@ -4903,6 +4923,29 @@ mod scc_tests {
 
         assert!(calc_stack.stack.borrow().is_empty());
         assert!(calc_stack.pending_completed_scc.borrow().is_none());
+    }
+
+    #[test]
+    fn test_checkpoint_is_started_only_in_the_current_iteration() {
+        let key = CalcId::for_test("m", 0);
+        let stack = make_calc_stack(&[]);
+        let mut scc = make_test_scc(fresh_nodes(&[key.dupe()]), key.dupe(), 0);
+        scc.reset_for_cold_start();
+        stack.push_scc(scc);
+        assert!(!stack.is_started_iteration_member(&key));
+        stack.set_iteration_node_in_progress(&key);
+        assert!(stack.is_started_iteration_member(&key));
+        let mut scc = stack.scc_stack.borrow_mut().pop().unwrap();
+        scc.node_state.insert(key.dupe(), done_for_test());
+        stack.push_scc(scc);
+        assert!(stack.is_started_iteration_member(&key));
+        stack
+            .scc_stack
+            .borrow_mut()
+            .last_mut()
+            .unwrap()
+            .advance_to_next_warm_iteration();
+        assert!(!stack.is_started_iteration_member(&key));
     }
 
     #[test]

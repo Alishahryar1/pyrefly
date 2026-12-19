@@ -3366,10 +3366,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // ForwardToFirstUse is handled here too: the partial answer shortcut
         // lives in get_idx (before push), so by the time we reach solve_binding
         // the shortcut didn't match and we fall through to normal resolution.
-        if let Binding::Forward(fwd)
-        | Binding::PatternCapture(fwd)
-        | Binding::ForwardToFirstUse(fwd) = binding
-        {
+        let fwd = match binding {
+            Binding::FlowCheckpoint(checkpoint) => {
+                self.solve_checkpoints_first(&checkpoint.previous);
+                Some(&checkpoint.target)
+            }
+            Binding::Forward(fwd)
+            | Binding::PatternCapture(fwd)
+            | Binding::ForwardToFirstUse(fwd) => Some(fwd),
+            _ => None,
+        };
+        if let Some(fwd) = fwd {
             // An alias shares the target slot's allocation, so it can only be
             // recorded once that slot holds the answer. An answer the
             // `AnswerScope` holds instead must be copied.
@@ -3921,6 +3928,29 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             || matches!(test.ty(), Type::Literal(lit) if lit.value == Lit::Bool(!runs_when))
     }
 
+    /// Solve the checkpoints that a checkpoint names, and the unsolved checkpoints that they name in
+    /// turn, oldest first. A checkpoint names only checkpoints made before it, so each finds those
+    /// it names solved, and solving a long chain of checkpoints takes a loop rather than a stack
+    /// frame per checkpoint. A checkpoint that the SCC being solved has already started in this
+    /// iteration counts as solved, so that each iteration visits each checkpoint once.
+    fn solve_checkpoints_first(&self, previous: &[Idx<Key>]) {
+        let unsolved = |idx: &Idx<Key>| !self.is_solved_or_started(*idx);
+        let mut pending: Vec<Idx<Key>> = previous.iter().copied().filter(unsolved).collect();
+        let mut found = SmallSet::new();
+        while let Some(idx) = pending.pop() {
+            if found.insert(idx)
+                && let Binding::FlowCheckpoint(checkpoint) = self.bindings().get(idx)
+            {
+                pending.extend(checkpoint.previous.iter().copied().filter(unsolved));
+            }
+        }
+        let mut found: Vec<Idx<Key>> = found.into_iter().collect();
+        found.sort();
+        for idx in found {
+            self.force_idx(idx);
+        }
+    }
+
     /// The binding that a read of `name` starts from, before any forwarding or flow narrowing.
     /// A merge in which every branch only narrowed the name, as after an earlier `if name:`,
     /// starts from the binding it narrowed.
@@ -3929,16 +3959,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .bindings()
             .read_target(ShortIdentifier::expr_name(name))
             .expect("a name read in a solved binding has a read");
-        loop {
-            let binding = self.bindings().get(idx);
-            idx = match binding {
-                Binding::Narrow(next, ..) | Binding::Phi(JoinStyle::NarrowOf(next), ..) => *next,
-                binding => match binding.forward_target() {
-                    Some(next) => next,
-                    None => return idx,
-                },
-            };
+        while let Some(next) = self.bindings().get(idx).before_narrowing_step() {
+            idx = next;
         }
+        idx
     }
 
     pub(crate) fn solve_expectation(
@@ -7998,6 +8022,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> TypeInfo {
         match binding {
             Binding::Forward(k) | Binding::PatternCapture(k) => self.get_idx(*k).clone(),
+            Binding::FlowCheckpoint(checkpoint) => {
+                self.solve_checkpoints_first(&checkpoint.previous);
+                self.get_idx(checkpoint.target).clone()
+            }
             Binding::PromoteForward(k) => self.resolve_promote_forward(*k),
             Binding::ForwardToFirstUse(k) => {
                 if let Some(def_idx) = self.def_idx_for_forward_to_first_use(*k)
@@ -8528,6 +8556,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn binding_to_type(&self, binding: &Binding, errors: &ErrorCollector) -> Type {
         match binding {
             Binding::Forward(..)
+            | Binding::FlowCheckpoint(..)
             | Binding::PatternCapture(..)
             | Binding::PromoteForward(..)
             | Binding::ForwardToFirstUse(..)

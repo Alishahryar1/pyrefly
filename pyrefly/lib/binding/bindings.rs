@@ -98,6 +98,7 @@ use crate::binding::binding::BranchInfo;
 use crate::binding::binding::DjangoRelationClass;
 use crate::binding::binding::ExhaustivenessKind;
 use crate::binding::binding::FirstUse;
+use crate::binding::binding::FlowCheckpoint;
 use crate::binding::binding::FunctionParameter;
 use crate::binding::binding::GateCondition;
 use crate::binding::binding::ImportBinding;
@@ -3452,6 +3453,10 @@ impl<'a> BindingsBuilder<'a> {
     ) -> (Idx<Key>, Option<(Idx<Key>, FirstUse)>) {
         let mut current = start_idx;
         let mut seen = SmallSet::new();
+        // The default target is the first checkpoint on the way, if any, rather than a binding past
+        // it: solving a checkpoint solves its chain's previous checkpoint first, which bounds the
+        // recursion through the chain (see `MAX_FLOW_NARROW_DEPTH`).
+        let mut checkpoint = None;
 
         loop {
             if seen.contains(&current) {
@@ -3469,10 +3474,13 @@ impl<'a> BindingsBuilder<'a> {
                 Some(Binding::LoopPhi(phi)) if phi.written_facets.is_some() => {
                     return match self.follow_to_partial_type(phi.entering) {
                         (def_idx, Some(partial)) => (def_idx, Some(partial)),
-                        (_, None) => (current, None),
+                        (_, None) => (checkpoint.unwrap_or(current), None),
                     };
                 }
                 Some(binding) if let Some(target) = binding.forward_target() => {
+                    if matches!(binding, Binding::FlowCheckpoint(..)) {
+                        checkpoint.get_or_insert(current);
+                    }
                     current = target;
                 }
                 // An `except` clause or a `finally` body sees a value that its `try` statement
@@ -3482,13 +3490,13 @@ impl<'a> BindingsBuilder<'a> {
                     if let Some(&start) = self.raise_join_starts.get(&current)
                         && branches.iter().any(|branch| branch.value_key == start) =>
                 {
-                    return match self.follow_to_partial_type(start) {
-                        (_, Some(partial)) => (current, Some(partial)),
-                        (_, None) => (current, None),
-                    };
+                    return (
+                        checkpoint.unwrap_or(current),
+                        self.follow_to_partial_type(start).1,
+                    );
                 }
                 _ => {
-                    return (current, None);
+                    return (checkpoint.unwrap_or(current), None);
                 }
             }
         }
@@ -4067,6 +4075,42 @@ impl<'a> BindingsBuilder<'a> {
                 self.narrow_in_current_flow(name, narrowed_idx);
             }
         }
+    }
+
+    /// Paths that merge into the same entry share its checkpoint and the links to the
+    /// preceding checkpoints (see `MAX_FLOW_NARROW_DEPTH`).
+    #[expect(
+        dead_code,
+        reason = "The binder emits checkpoints in a separate change"
+    )]
+    pub(crate) fn insert_checkpoint(
+        &mut self,
+        end: Idx<Key>,
+        previous: ThinVec<Idx<Key>>,
+    ) -> Idx<Key> {
+        let key = Key::FlowCheckpoint(Box::new((end, self.idx_to_key(end).range())));
+        if let Some(idx) = self.table.get::<Key>().0.key_to_idx(&key) {
+            return idx;
+        }
+        // The walk to where a read starts before narrowing goes as far as the bindings made so far
+        // let it: it stops at a key whose binding comes later, such as the phi at the head of a
+        // loop the chain is in, where the solver continues. The checkpoints on the way record
+        // their own walks, so this walks at most one stretch of a long chain.
+        let mut before_narrowing = end;
+        while let Some(next) = self
+            .idx_to_binding(before_narrowing)
+            .and_then(Binding::before_narrowing_step)
+        {
+            before_narrowing = next;
+        }
+        self.insert_binding(
+            key,
+            Binding::FlowCheckpoint(Box::new(FlowCheckpoint {
+                target: end,
+                previous: previous.into_iter().collect(),
+                before_narrowing,
+            })),
+        )
     }
 
     pub(crate) fn bind_lambda_param(&mut self, name: &Identifier, kind: LambdaKind, usage: &Usage) {

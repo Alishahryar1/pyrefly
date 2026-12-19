@@ -7487,6 +7487,10 @@ impl<'a> BindingsBuilder<'a> {
         if depth >= MAX_BACK_EDGE_MERGE_DEPTH {
             return None;
         }
+        // A checkpoint after a merge has the merge's value.
+        if let Some(Binding::FlowCheckpoint(checkpoint)) = self.idx_to_binding(idx) {
+            return self.back_edge_without_head(name, checkpoint.target, head, depth);
+        }
         let Some(Binding::Phi(JoinStyle::SimpleMerge, branches, None)) = self.idx_to_binding(idx)
         else {
             return None;

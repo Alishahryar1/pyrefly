@@ -162,6 +162,7 @@ impl Bindings {
                 Step::Next(*target)
             }
             Binding::Narrow(target, ..) => Step::Next(*target),
+            Binding::FlowCheckpoint(checkpoint) => Step::Next(checkpoint.target),
             Binding::Phi(JoinStyle::NarrowOf(base), ..) if JOINS_OF_ONE => Step::Next(*base),
             Binding::Gated(gated) => Step::Next(gated.1),
             Binding::ClearFacets(cleared) => Step::Next(cleared.0),
