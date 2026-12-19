@@ -4214,7 +4214,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let closed = |gate: &SuiteGate| match &gate.condition {
                     GateCondition::ManagerSuppresses { exits } => exits
                         .iter()
-                        .all(|exit| self.exit_never_suppresses(self.get_idx(*exit).ty())),
+                        .all(|exit| self.exit_never_suppresses(self.get_idx(exit).ty())),
                     GateCondition::ExpressionReturns { result } => self.statement_diverges(*result),
                     GateCondition::SomePathReturns { last_exprs } => last_exprs
                         .iter()
@@ -8647,7 +8647,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     && !x
                         .exits
                         .iter()
-                        .any(|exit| self.exit_may_suppress(self.get_idx(*exit).ty()))
+                        .any(|exit| self.exit_may_suppress(self.get_idx(exit).ty()))
                 {
                     self.heap.mk_never()
                 } else {

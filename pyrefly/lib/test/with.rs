@@ -43,8 +43,9 @@ def unchanged(x: str | bytes) -> None:
             let key = bindings.idx_to_key(idx);
             let Binding::SuppressedException(query) = bindings.get(idx) else { panic!("suppression-only query data") };
             assert!(query.body.is_none());
-            assert_eq!(query.exits.len(), 1);
-            let context = query.exits[0];
+            let exits: Vec<_> = query.exits.iter().collect();
+            assert_eq!(exits.len(), 1);
+            let context = exits[0];
             assert!(matches!(bindings.idx_to_key(context), Key::ContextExit(_)), "exit comes from the original manager, not its as value");
             assert!(bindings.idx_to_key(context).range().start() > key.range().start());
             let known_false = bindings.module().code_at(bindings.idx_to_key(context).range()).starts_with("nullcontext");

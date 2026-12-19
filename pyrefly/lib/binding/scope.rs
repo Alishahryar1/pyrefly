@@ -85,6 +85,7 @@ use crate::binding::binding::Label;
 use crate::binding::binding::LabelId;
 use crate::binding::binding::LabelPath;
 use crate::binding::binding::LoopPhi;
+use crate::binding::binding::ManagerExits;
 use crate::binding::binding::MethodSelfKind;
 use crate::binding::binding::MethodThatSetsAttr;
 use crate::binding::binding::NNModuleRegistration;
@@ -7730,9 +7731,9 @@ impl<'a> BindingsBuilder<'a> {
         {
             return;
         }
-        let exits = self.context_exits(contexts, kind);
+        let exits = ManagerExits::new(self.context_exits(contexts, kind));
         let suppression = |k: usize| SuppressedException {
-            exits: exits[..=k].to_vec().into_boxed_slice(),
+            exits: exits.prefix(k + 1),
             body: None,
         };
         let raises: Vec<(RaiseValues, TextRange, SuppressedException)> = raises

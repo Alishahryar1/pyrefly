@@ -2903,7 +2903,7 @@ pub(crate) enum GateCondition {
     /// A `with` whose body ended in a jump. Control continues past it only if one of these
     /// managers suppresses the exception that reached it, so the code after is dead when every
     /// one of them is known not to.
-    ManagerSuppresses { exits: Box<[Idx<Key>]> },
+    ManagerSuppresses { exits: ManagerExits },
     /// An expression statement. Control continues past it only if evaluating it returned, so
     /// the code after is dead when its type is `Never`.
     ExpressionReturns { result: Idx<Key> },
@@ -2913,13 +2913,45 @@ pub(crate) enum GateCondition {
     SomePathReturns { last_exprs: Box<[Box<[LastPath]>]> },
 }
 
+/// The `Key::ContextExit` of the context managers of a `with` statement that may suppress what a
+/// gate asks about, the first `len` of the statement's managers, outermost first. The gates of one
+/// statement share the list of its managers' exits.
+#[derive(Clone, Debug)]
+pub(crate) struct ManagerExits {
+    exits: Arc<[Idx<Key>]>,
+    len: usize,
+}
+
+impl ManagerExits {
+    pub(crate) fn new(exits: Box<[Idx<Key>]>) -> Self {
+        let len = exits.len();
+        Self {
+            exits: exits.into(),
+            len,
+        }
+    }
+
+    /// The exits of the first `len` of these managers.
+    pub(crate) fn prefix(&self, len: usize) -> Self {
+        debug_assert!(len <= self.len, "a prefix of the managers");
+        Self {
+            exits: self.exits.dupe(),
+            len,
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Idx<Key>> + '_ {
+        self.exits[..self.len].iter().copied()
+    }
+}
+
 /// Data for the reachability of the code following a `with` statement whose body
 /// raised, or may have raised before executing a terminating jump.
 #[derive(Clone, Debug)]
 pub(crate) struct SuppressedException {
-    /// The `Key::ContextExit` of each `with` item, outermost first. Any one of them suppressing
-    /// the exception is enough for control flow to resume.
-    pub(crate) exits: Box<[Idx<Key>]>,
+    /// The managers that may suppress the exception. Any one of them suppressing it is enough for
+    /// control flow to resume.
+    pub(crate) exits: ManagerExits,
     /// Set when the body did not syntactically terminate but ended in an expression
     /// that may have type `Never` (e.g. a `NoReturn` call or a nested `with`). The body
     /// only terminates if this solves to `Never`.
@@ -3664,7 +3696,7 @@ impl DisplayWith<Bindings> for Binding {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    write!(f, "{}", ctx.display(*idx))?;
+                    write!(f, "{}", ctx.display(idx))?;
                 }
                 write!(f, "], ")?;
                 match x.body {

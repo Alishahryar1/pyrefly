@@ -99,6 +99,7 @@ use crate::binding::binding::KeyTParamVariance;
 use crate::binding::binding::KeyTypeAlias;
 use crate::binding::binding::LegacyTypeParamsSignature;
 use crate::binding::binding::LinkedKey;
+use crate::binding::binding::ManagerExits;
 use crate::binding::binding::ModuleDiagnostic;
 use crate::binding::binding::NNModuleRegistrationKind;
 use crate::binding::binding::NarrowUseLocation;
@@ -2868,6 +2869,8 @@ impl<'a> BindingsBuilder<'a> {
                 // of its fields from the flow at its end, which the join would change even for a
                 // manager that cannot suppress, so it does not join them.
                 let joined = reachable && !terminated && body.is_none() && !in_class_body;
+                // The managers' exits, which the gates below share, built where one needs them.
+                let mut exits: Option<ManagerExits> = None;
                 if let Some(narrow_entry) = narrow_entry {
                     if reachable
                         && !joined
@@ -2876,12 +2879,17 @@ impl<'a> BindingsBuilder<'a> {
                             || entering_may_raise)
                         && !facet_roots.unknown
                     {
-                        let exits = self.context_exits(&context_ranges, kind);
+                        let exits = exits.get_or_insert_with(|| {
+                            ManagerExits::new(self.context_exits(&context_ranges, kind))
+                        });
                         self.merge_with_narrows(
                             &narrow_entry,
                             &facet_roots.names,
                             with_range,
-                            SuppressedException { exits, body: None },
+                            SuppressedException {
+                                exits: exits.clone(),
+                                body: None,
+                            },
                         );
                     }
                     self.scopes.release(narrow_entry);
@@ -2891,7 +2899,9 @@ impl<'a> BindingsBuilder<'a> {
                 }
                 self.scopes.release(entry);
                 if reachable && suppressible {
-                    let exits = self.context_exits(&context_ranges, kind);
+                    let exits = exits.unwrap_or_else(|| {
+                        ManagerExits::new(self.context_exits(&context_ranges, kind))
+                    });
                     let key = self.insert_binding(
                         Key::SuppressedException(with_range),
                         Binding::SuppressedException(Box::new(SuppressedException {
