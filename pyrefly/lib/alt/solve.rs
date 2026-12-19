@@ -443,6 +443,8 @@ pub(crate) enum TypeFormContext<'a> {
     ParameterArgsAnnotation,
     ParameterKwargsAnnotation,
     ReturnAnnotation,
+    /// The return annotation of a marked lookup's `__class_getitem__`.
+    TypeLookupDefinition,
     /// Constraints or upper bound for type variables
     TypeVarConstraint,
     /// Default values for each kind of type variable
@@ -1183,7 +1185,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> AnnotationWithTarget {
         match binding {
             BindingAnnotation::AnnotateExpr(target, x, class_key, override_func) => {
-                let type_form_context = target.type_form_context();
+                let type_form_context = if matches!(target, AnnotationTarget::Return(name) if name == &dunder::CLASS_GETITEM)
+                    && let Some(class_key) = class_key
+                    && let Some(class) = self.get_idx(*class_key).0.as_ref()
+                    && self.has_type_lookup_marker(class)
+                {
+                    TypeFormContext::TypeLookupDefinition
+                } else {
+                    target.type_form_context()
+                };
                 // Filter repeated inherited `Any` only when both this operation and
                 // its module collect diagnostics. Binding solves use active local
                 // collectors even for silent dependencies, whose module collector
@@ -4739,6 +4749,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if let Some(cls) = &class.0 {
             let class_bases = self.get_base_types_for_class(cls);
             let class_field_map = self.get_class_field_map(cls);
+            self.validate_type_lookup_class(cls, cls.range(self), errors);
             self.check_consistent_override_for_class(cls, class_bases, &class_field_map, errors);
             self.check_descriptor_inheritance(cls, class_bases, errors);
             self.check_variance_for_class(cls, errors);

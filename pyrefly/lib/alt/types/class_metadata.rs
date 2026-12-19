@@ -137,6 +137,7 @@ pub(crate) struct ClassMetadata {
     is_factory_boy_factory: bool,
     /// Whether this class is a metaclass (i.e., a subclass of `type`).
     is_metaclass: bool,
+    has_type_lookup_marker: bool,
     explicit_slots: ExplicitSlots,
 }
 
@@ -223,6 +224,7 @@ static RECURSIVE_CLASS_METADATA: ClassMetadata = ClassMetadata {
     is_factory_boy_factory: false,
     django_rest_framework_serializer_kind: None,
     is_metaclass: false,
+    has_type_lookup_marker: false,
     explicit_slots: ExplicitSlots::Absent,
 };
 
@@ -254,6 +256,7 @@ impl ClassMetadata {
         is_marshmallow_schema: bool,
         is_factory_boy_factory: bool,
         is_metaclass: bool,
+        has_type_lookup_marker: bool,
         explicit_slots: ExplicitSlots,
     ) -> ClassMetadata {
         ClassMetadata {
@@ -283,8 +286,13 @@ impl ClassMetadata {
             is_marshmallow_schema,
             is_factory_boy_factory,
             is_metaclass,
+            has_type_lookup_marker,
             explicit_slots,
         }
+    }
+
+    pub(crate) fn has_type_lookup_marker(&self) -> bool {
+        self.has_type_lookup_marker
     }
 
     pub(crate) fn recursive() -> &'static Self {

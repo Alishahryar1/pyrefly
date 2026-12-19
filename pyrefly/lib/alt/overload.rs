@@ -43,7 +43,6 @@ use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::tuple::Tuple;
-use pyrefly_types::type_level_dsl::ShapeDslDiagnostic;
 use pyrefly_types::type_output::DisplayOutput;
 use pyrefly_types::type_output::TypeOutput;
 use pyrefly_types::type_var::Restriction;
@@ -72,6 +71,7 @@ use crate::alt::callable::CallArg;
 use crate::alt::callable::CallKeyword;
 use crate::alt::callable::CallValue;
 use crate::alt::callable::CallWithTypes;
+use crate::alt::callable::ReturnTypeResolutionError;
 use crate::alt::callable::contains_argument_bindings;
 use crate::alt::expr::TypeOrExpr;
 use crate::alt::unwrap::HintRef;
@@ -99,7 +99,7 @@ struct CalledOverload<'f> {
     arg_errors: ErrorCollector,
     call_errors: ErrorCollector,
     specialization_errors: Vec<TypeVarSpecializationError>,
-    return_type_errors: Vec<ShapeDslDiagnostic>,
+    return_type_errors: Vec<ReturnTypeResolutionError>,
     defaults_used: SmallSet<Quantified>,
     /// Maps each argument's position to the parameter it was matched against.
     argmap: ArgMap,
@@ -303,19 +303,48 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         &self,
         overload_table: &OverloadTable,
         t: Type,
-    ) -> (Type, Vec<ShapeDslDiagnostic>) {
+        range: TextRange,
+    ) -> (Type, Vec<ReturnTypeResolutionError>) {
         let per_row = self.solver().per_row(overload_table, || {
-            self.solver().for_return_boundary(t.clone(), self)
+            let (mut ty, shape_errors) = self.solver().for_return_boundary(t.clone(), self);
+            let has_lookup = ty.any(|ty| matches!(ty, Type::TypeLookupApplication(_)));
+            if has_lookup {
+                self.prepare_type_lookups(&mut ty);
+            }
+            (ty, shape_errors, has_lookup)
         });
-        let shape_diagnostics = if per_row.len() == 1 {
-            per_row.first().1.clone()
+        let single_row = per_row.len() == 1;
+        let mut errors = if single_row {
+            per_row
+                .first()
+                .1
+                .iter()
+                .cloned()
+                .map(ReturnTypeResolutionError::Shape)
+                .collect()
         } else {
             Vec::new()
         };
-        let per_row = per_row.mapped(|(result, _)| result);
+        // A synthesized lookup call can itself finish returns. Evaluate it only
+        // after the row-local solver answers have been restored.
+        let per_row = per_row.mapped(|(mut ty, _, has_lookup)| {
+            if has_lookup {
+                let lookup_errors = self.normalize_type_lookups(&mut ty, range);
+                // Like shape evaluation, a failure in one of several potential
+                // solutions must not become a selected-call diagnostic.
+                if single_row {
+                    errors.extend(
+                        lookup_errors
+                            .into_iter()
+                            .map(ReturnTypeResolutionError::TypeLookup),
+                    );
+                }
+            }
+            ty
+        });
         (
             self.combine_overload_results(per_row, overload_table),
-            shape_diagnostics,
+            errors,
         )
     }
 

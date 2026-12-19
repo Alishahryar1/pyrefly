@@ -625,6 +625,14 @@ impl<Ans: LookupAnswer> AnswersSolver<'_, '_, Ans> {
             Type::Unpack(inner, _) => {
                 self.on_type(path, inner, on_edge, on_var);
             }
+            Type::TypeLookupApplication(lookup) => {
+                let state = path
+                    .compose_direction(DirectionalVariance::Invariant)
+                    .into_state();
+                for operand in lookup.args.iter() {
+                    operand.for_each_free_quantified(&mut |q| on_var(q, state));
+                }
+            }
             Type::Int(dim) => {
                 // Symbolic integer expressions contain types, all invariant.
                 self.on_int(dim, path, on_edge, on_var);

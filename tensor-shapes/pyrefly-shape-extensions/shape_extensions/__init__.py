@@ -63,8 +63,17 @@ __all__ = [
     "shape_transform",
     "shape_vars",
     "static_jaxtyping",
+    "type_lookup",
     "type_shape_dsl_function",
 ]
+
+
+_TypeLookupT = typing.TypeVar("_TypeLookupT", bound=type[typing.Any])
+
+
+def type_lookup(cls: _TypeLookupT, /) -> _TypeLookupT:
+    """Mark a class as a Pyrefly type lookup without changing it at runtime."""
+    return cls
 
 
 def _return_class(cls, params):

@@ -340,6 +340,11 @@ pub struct Quantified {
 }
 
 impl Quantified {
+    /// Clear the boundary-finalization marker and report whether it was set.
+    pub fn take_finalization_marker(&mut self) -> bool {
+        mem::take(&mut self.needs_finalization)
+    }
+
     pub fn with_needs_finalization(self) -> Self {
         Self {
             needs_finalization: true,

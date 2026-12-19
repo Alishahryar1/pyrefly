@@ -1059,9 +1059,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         // already been checked.
                         check_deprecation = false;
                     }
+                    if let Some(context) = type_form_context
+                        && let Type::ClassDef(class) = base.ty()
+                        && let Some(lookup) =
+                            self.try_type_lookup_subscript(*class, x, context, errors)
+                    {
+                        TypeInfo::of_ty(lookup)
                     // A qualifier like `NotRequired[int]` is a legal runtime value, which
                     // typeshed types as `object`.
-                    if type_form_context.is_none()
+                    } else if type_form_context.is_none()
                         && let Type::Type(inner) = base.ty()
                         && matches!(
                             **inner,

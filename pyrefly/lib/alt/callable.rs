@@ -65,6 +65,7 @@ use crate::alt::shape_extension::capture_named_ints_source;
 use crate::alt::shape_extension::extend_shape_extension_vars_from_targs;
 use crate::alt::shape_extension::shape_extension_vars;
 use crate::alt::solve::Iterable;
+use crate::alt::type_lookup::TypeLookupError;
 use crate::alt::unwrap::HintRef;
 use crate::alt::unwrap::MAX_HINT_WIDTH;
 use crate::error::collector::ErrorCollector;
@@ -521,6 +522,15 @@ pub(crate) enum AnyTypeSite {
     Argument,
     /// The value of an attribute without an annotation, which was inferred from the value.
     UnannotatedAttribute,
+}
+
+/// A diagnostic discovered while finalizing a call candidate's return type.
+///
+/// These diagnostics do not affect overload or contextual-hint selection.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ReturnTypeResolutionError {
+    Shape(ShapeDslDiagnostic),
+    TypeLookup(TypeLookupError),
 }
 
 impl Ranged for CallArg<'_> {
@@ -2681,7 +2691,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> (
         Type,
         Vec<TypeVarSpecializationError>,
-        Vec<ShapeDslDiagnostic>,
+        Vec<ReturnTypeResolutionError>,
         ArgMap,
         SmallSet<Quantified>,
         OverloadTable,
@@ -2731,7 +2741,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) -> (
         Type,
         Vec<TypeVarSpecializationError>,
-        Vec<ShapeDslDiagnostic>,
+        Vec<ReturnTypeResolutionError>,
         ArgMap,
         SmallSet<Quantified>,
         OverloadTable,
@@ -3025,7 +3035,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let mut errors = finish_result.map_or_else(|e| e.to_vec(), |_| Vec::new());
         errors.extend(restriction_errors);
 
-        let (ret, return_type_errors) = self.finish_return(&overload_table, callable.ret.clone());
+        let (ret, return_type_errors) =
+            self.finish_return(&overload_table, callable.ret.clone(), arguments_range);
 
         (
             ret,

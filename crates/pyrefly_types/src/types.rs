@@ -1757,14 +1757,35 @@ impl Type {
     }
 
     fn visit_type_variables<'a>(&'a self, f: &mut dyn FnMut(TypeVariable<'a>)) {
-        fn visit<'a>(ty: &'a Type, f: &mut dyn FnMut(TypeVariable<'a>)) {
-            if let Some(tv) = TypeVariable::new(ty) {
-                f(tv);
-                return;
-            }
-            ty.recurse_type_variable_positions(&mut |inside| visit(inside, f));
+        self.visit_type_variables_impl::<true>(f);
+    }
+
+    fn visit_type_variables_impl<'a, const VISIT_LOOKUP_OPERANDS: bool>(
+        &'a self,
+        f: &mut dyn FnMut(TypeVariable<'a>),
+    ) {
+        if !VISIT_LOOKUP_OPERANDS && matches!(self, Type::TypeLookupApplication(_)) {
+            return;
         }
-        visit(self, f)
+        if let Some(tv) = TypeVariable::new(self) {
+            f(tv);
+        } else {
+            self.recurse_type_variable_positions(&mut |inside| {
+                inside.visit_type_variables_impl::<VISIT_LOOKUP_OPERANDS>(f);
+            });
+        }
+    }
+
+    /// Variables that a gradual comparison may constrain. A lookup's result
+    /// does not provide evidence about its operands.
+    pub fn collect_maybe_placeholder_vars_for_any(&self) -> Vec<Var> {
+        let mut vars = Vec::new();
+        self.visit_type_variables_impl::<false>(&mut |t| {
+            if let TypeVariable::Var(var) = t {
+                vars.push(var);
+            }
+        });
+        vars
     }
 
     pub fn for_each_quantified<'a>(&'a self, f: &mut impl FnMut(&'a Quantified)) {
@@ -1830,8 +1851,8 @@ impl Type {
         }
     }
 
-    /// The mutable form of [`Type::recurse_with_type_parameter_scopes`].
-    pub(crate) fn recurse_with_type_parameter_scopes_mut(
+    /// Visit immediate children, threading enclosing type parameter binders into the visitor.
+    pub fn recurse_with_type_parameter_scopes_mut(
         &mut self,
         in_scope: &mut Vec<Quantified>,
         f: &mut dyn FnMut(&mut Type, &mut Vec<Quantified>),
@@ -2930,6 +2951,11 @@ impl Type {
 
     /// Materializes `self` in place, children first.
     fn materialize_mut(&mut self, env: &dyn TypeEnv) {
+        // A gradual input is still part of an opaque lookup's identity, not a
+        // gradual part of the result to materialize during assignability checks.
+        if matches!(self, Type::TypeLookupApplication(_)) {
+            return;
+        }
         if self.is_any() {
             *self = Type::Materialization;
             return;

@@ -80,6 +80,7 @@ use crate::alt::callable::CallKeyword;
 use crate::alt::callable::CallValue;
 use crate::alt::callable::CallWithTypes;
 use crate::alt::callable::ConstructorArguments;
+use crate::alt::callable::ReturnTypeResolutionError;
 use crate::alt::class::class_field::ClassAttribute;
 use crate::alt::class::class_field::DescriptorBase;
 use crate::alt::class::dataclass::ReplaceKind;
@@ -1447,12 +1448,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     pub(crate) fn add_return_type_resolution_errors(
         &self,
-        errors_to_add: impl IntoIterator<Item = ShapeDslDiagnostic>,
+        errors_to_add: impl IntoIterator<Item = ReturnTypeResolutionError>,
         range: TextRange,
         errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
     ) {
         for diagnostic in errors_to_add.into_iter().unique() {
+            let diagnostic = match diagnostic {
+                ReturnTypeResolutionError::TypeLookup(error) => {
+                    self.report_type_lookup_error(&error, range, errors);
+                    continue;
+                }
+                ReturnTypeResolutionError::Shape(diagnostic) => diagnostic,
+            };
             match diagnostic {
                 ShapeDslDiagnostic::Invalid(ShapeError::BadIndex { message }) => {
                     self.error_with_context(
@@ -2138,9 +2146,27 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         // Build an instance per solution to preserve correlations between its type arguments.
         let result = if let Some(ctor_table) = ctor_table {
-            self.finish_return(&ctor_table, result).0
+            let (ty, late_errors) = self.finish_return(&ctor_table, result, arguments_range);
+            // This second return pass substitutes the constructor's final class arguments.
+            // Shape diagnostics retain their existing reporting policy.
+            self.add_return_type_resolution_errors(
+                late_errors
+                    .into_iter()
+                    .filter(|error| matches!(error, ReturnTypeResolutionError::TypeLookup(_))),
+                arguments_range,
+                &return_errors,
+                context,
+            );
+            ty
         } else {
-            self.solver().expand(result, self)
+            let mut ty = self.solver().expand(result, self);
+            if ty.any(|ty| matches!(ty, Type::TypeLookupApplication(_))) {
+                self.prepare_type_lookups(&mut ty);
+                for error in self.normalize_type_lookups(&mut ty, arguments_range) {
+                    self.report_type_lookup_error(&error, arguments_range, &return_errors);
+                }
+            }
+            ty
         };
         // Normalize builtins.tuple instances to structural Type::Tuple so downstream
         // match arms (concat, unpacking, except, etc.) handle them directly.

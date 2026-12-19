@@ -42,6 +42,20 @@ class ShapeTransformRuntimeTest(unittest.TestCase):
         self.assertIn("type_shape_dsl_function", shape_extensions.__all__)
 
 
+class TypeLookupRuntimeTest(unittest.TestCase):
+    def test_preserves_class_identity_and_subscription(self) -> None:
+        class Lookup:
+            def __class_getitem__(cls, args: object) -> object:
+                return args
+
+        decorated = shape_extensions.type_lookup(Lookup)
+        self.assertIs(decorated, Lookup)
+        self.assertEqual(decorated[int, float], (int, float))
+        Token = typing.TypeVar("Token")
+        self.assertEqual(decorated[Token, float], (Token, float))
+        self.assertIn("type_lookup", shape_extensions.__all__)
+
+
 class ShapeVarsRuntimeTest(unittest.TestCase):
     def test_empty_declaration_preserves_functions(self) -> None:
         def identity(value: int) -> int:

@@ -2705,20 +2705,23 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
         let type_order = self.type_order;
         match (got, want) {
             (Type::Any(_), _) => {
-                all(want.collect_maybe_placeholder_vars().iter(), |var| {
-                    // Variables in `want` now have `Any` as a lower bound.
-                    // TODO(https://github.com/pyrefly-org/pyrefly/issues/105): whether to add a lower
-                    // or upper bound should depend on variance.
-                    self.solver.add_lower_bound(
-                        *var,
-                        got.clone(),
-                        &mut |got, want| self.is_subset_eq(got, want),
-                        &type_order,
-                    )
-                })
+                all(
+                    want.collect_maybe_placeholder_vars_for_any().iter(),
+                    |var| {
+                        // Variables in `want` now have `Any` as a lower bound.
+                        // TODO(https://github.com/pyrefly-org/pyrefly/issues/105): whether to add a lower
+                        // or upper bound should depend on variance.
+                        self.solver.add_lower_bound(
+                            *var,
+                            got.clone(),
+                            &mut |got, want| self.is_subset_eq(got, want),
+                            &type_order,
+                        )
+                    },
+                )
             }
             (_, Type::Any(_)) => {
-                all(got.collect_maybe_placeholder_vars().iter(), |var| {
+                all(got.collect_maybe_placeholder_vars_for_any().iter(), |var| {
                     // Variables in `got` now have `Any` as an upper bound.
                     // TODO(https://github.com/pyrefly-org/pyrefly/issues/105): whether to add a lower
                     // or upper bound should depend on variance.
@@ -2733,6 +2736,18 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
             (Type::Never(_), _) => Ok(()),
             (_, Type::ClassType(want)) if want.is(KnownClass::Object) => {
                 Ok(()) // everything is an instance of `object`
+            }
+            (Type::TypeLookupApplication(left), Type::TypeLookupApplication(right))
+                if left.class == right.class =>
+            {
+                // Read solved operands without constraining any unresolved operand.
+                // Exact structural equality is checked before this arm.
+                ok_or(
+                    (got.may_contain_placeholder_var() || want.may_contain_placeholder_var())
+                        && self.solver.expand(got.clone(), &self.type_order)
+                            == self.solver.expand(want.clone(), &self.type_order),
+                    SubsetError::Other,
+                )
             }
             (Type::SpecializedClassDef(got), want) => {
                 self.is_subset_eq(&Type::type_of(Type::ClassType(got.clone())), want)
