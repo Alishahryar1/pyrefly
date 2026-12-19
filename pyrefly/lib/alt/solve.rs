@@ -3371,7 +3371,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.solve_checkpoints_first(&checkpoint.previous);
                 Some(&checkpoint.target)
             }
-            Binding::Forward(fwd)
+            Binding::FieldRead { source: fwd, .. }
+            | Binding::Forward(fwd)
             | Binding::PatternCapture(fwd)
             | Binding::ForwardToFirstUse(fwd) => Some(fwd),
             _ => None,
@@ -8056,7 +8057,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         errors: &ErrorCollector,
     ) -> TypeInfo {
         match binding {
-            Binding::Forward(k) | Binding::PatternCapture(k) => self.get_idx(*k).clone(),
+            Binding::FieldRead { source: k, .. }
+            | Binding::Forward(k)
+            | Binding::PatternCapture(k) => self.get_idx(*k).clone(),
             Binding::FlowCheckpoint(checkpoint) => {
                 self.solve_checkpoints_first(&checkpoint.previous);
                 self.get_idx(checkpoint.target).clone()
@@ -8619,6 +8622,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             | Binding::LoopPhi(..)
             | Binding::Gated(..)
             | Binding::Narrow(..)
+            | Binding::FieldRead { .. }
             | Binding::AttributeEffect(..)
             | Binding::AssignToAttribute(..)
             | Binding::AssignToSubscript(..)

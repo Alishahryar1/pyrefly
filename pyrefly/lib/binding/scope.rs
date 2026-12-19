@@ -7857,6 +7857,7 @@ impl<'a> BindingsBuilder<'a> {
         let mut cursor = *branches.iter().find(|idx| **idx != entering)?;
         let mut last = SmallMap::new();
         let mut count = 0;
+        let mut first = SmallMap::new();
         while cursor != head {
             match self.idx_to_binding(cursor)? {
                 Binding::FlowCheckpoint(checkpoint) => cursor = checkpoint.target,
@@ -7874,11 +7875,12 @@ impl<'a> BindingsBuilder<'a> {
                     }
                     count += 1;
                     let read = ShortIdentifier::expr_name(base);
+                    first.insert(store.attr.attr.id.clone(), count);
                     if !last.contains_key(&store.attr.attr.id) {
                         if self.owns_lambda_parameters(cursor) {
                             return None;
                         }
-                        last.insert(store.attr.attr.id.clone(), (read, cursor));
+                        last.insert(store.attr.attr.id.clone(), (read, cursor, count));
                     }
                     cursor = self.keys_at_name_read(read)?.0;
                 }
@@ -7890,22 +7892,81 @@ impl<'a> BindingsBuilder<'a> {
         if count != writes.len() {
             return None;
         }
+        // Process final stores in execution order, so a read's source, when known, has
+        // already been checked for the length of the dependency chain it would introduce.
+        let mut effects = SmallMap::new();
+        for (field, (read, idx, position)) in last.into_iter().rev() {
+            let mut depth = 1;
+            if let Some((load, attr, receiver)) = self.copied_field(idx, read, name) {
+                let input = if let Some(&(source, previous_depth)) = effects.get(&attr) {
+                    Some((source, previous_depth))
+                } else if first.get(&attr).is_none_or(|first| *first <= position) {
+                    // Positions count backwards from the end. The first write is this
+                    // store or a later one, so the read still sees the head's field.
+                    Some((head, 0))
+                } else {
+                    // An intermediate write, not the final one. Read the full receiver.
+                    None
+                };
+                if let Some((source, previous_depth)) = input
+                    && previous_depth < MAX_FLOW_NARROW_DEPTH
+                    && source != receiver
+                {
+                    self.loop_field_reads.insert(load, (receiver, source));
+                    depth += previous_depth;
+                }
+            }
+            let key = self.insert_binding(
+                Key::AttributeEffect(read),
+                Binding::AttributeEffect(idx, entering),
+            );
+            let Some(Binding::AssignToAttribute(store)) = self.idx_to_binding_mut(idx) else {
+                unreachable!("only direct attribute stores contribute effects")
+            };
+            store.effect = Some(key);
+            effects.insert(field, (key, depth));
+        }
         Some(
-            last.into_iter()
-                .map(|(field, (read, idx))| {
-                    let key = self.insert_binding(
-                        Key::AttributeEffect(read),
-                        Binding::AttributeEffect(idx, entering),
-                    );
-                    let Some(Binding::AssignToAttribute(store)) = self.idx_to_binding_mut(idx)
-                    else {
-                        unreachable!("only direct attribute stores contribute effects")
-                    };
-                    store.effect = Some(key);
-                    (field, key)
-                })
+            effects
+                .into_iter()
+                .map(|(field, (idx, _))| (field, idx))
                 .collect(),
         )
+    }
+
+    /// A direct field copy, possibly through a local. Check that the read saw the exact
+    /// receiver the store sees, so a write between a temporary and its use cannot leak back.
+    fn copied_field(
+        &self,
+        idx: Idx<Key>,
+        target: ShortIdentifier,
+        name: &Name,
+    ) -> Option<(ShortIdentifier, Name, Idx<Key>)> {
+        let Binding::AssignToAttribute(store) = self.idx_to_binding(idx)? else {
+            return None;
+        };
+        let ExprOrBinding::Expr(value) = &*store.value else {
+            return None;
+        };
+        let value = if let Expr::Name(local) = value {
+            let (idx, _) = self.keys_at_name_read(ShortIdentifier::expr_name(local))?;
+            let Binding::NameAssign(assign) = self.idx_to_binding(idx)? else {
+                return None;
+            };
+            &assign.expr
+        } else {
+            value
+        };
+        let Expr::Attribute(attr) = value else {
+            return None;
+        };
+        let Expr::Name(base) = &*attr.value else {
+            return None;
+        };
+        let read = ShortIdentifier::expr_name(base);
+        let (receiver, _) = self.keys_at_name_read(read)?;
+        (base.id == *name && self.keys_at_name_read(target)?.0 == receiver)
+            .then(|| (read, attr.attr.id.clone(), receiver))
     }
 
     /// The idx holding the merged type, given the idxs of the branch types, the writes to the

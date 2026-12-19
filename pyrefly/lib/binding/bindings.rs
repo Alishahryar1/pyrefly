@@ -706,6 +706,8 @@ pub(crate) struct BindingsBuilder<'a> {
     environment_names: SmallSet<Name>,
     /// Reads keyed by source occurrence and finalized in insertion order.
     deferred_bound_names: SmallMap<ShortIdentifier, DeferredBoundName>,
+    /// Direct field loads that need only a single earlier store on a loop's back edge.
+    pub(super) loop_field_reads: SmallMap<ShortIdentifier, (Idx<Key>, Idx<Key>)>,
     /// The captures of function bodies that see the values their function can see, bound once the
     /// module is (see `BindingsBuilder::bind_deferred_captures`).
     deferred_captures: Vec<DeferredCapture>,
@@ -1435,6 +1437,7 @@ impl Bindings {
             environment_definitions: SmallMap::new(),
             environment_names: SmallSet::new(),
             deferred_bound_names: SmallMap::new(),
+            loop_field_reads: SmallMap::new(),
             deferred_captures: Vec::new(),
             checked_reads: Vec::new(),
             bool_op_initializations: None,
@@ -3405,6 +3408,11 @@ impl<'a> BindingsBuilder<'a> {
             // A lambda parameter is never promoted: `Key::check_shortcut` gives a read of its
             // definition the parameter's type.
             Binding::PromoteForward(target_idx)
+        } else if !self.loop_field_reads.is_empty()
+            && let Some(&(receiver, source)) = self.loop_field_reads.get(&read)
+            && receiver == target_idx
+        {
+            Binding::FieldRead { source, receiver }
         } else {
             Binding::Forward(target_idx)
         };

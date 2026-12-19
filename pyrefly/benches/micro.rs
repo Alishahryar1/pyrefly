@@ -1411,6 +1411,39 @@ fn constructor_dispatch(c: &mut Criterion) {
     );
 }
 
+/// Returning a field assigned from another field should not put every intervening write
+/// in the cycle, whether the copy goes through a local or not.
+fn loop_field_reads(c: &mut Criterion) {
+    let count = 5_000;
+    let fields = joined(100, "\n", |i| format!("    b{i}: int = 0"));
+    for errors in [false, true] {
+        let stores = joined(count, "\n", |i| {
+            let value = if errors && (i == 0 || i == count / 2 || i == count - 1) {
+                "'s'"
+            } else {
+                "1"
+            };
+            format!("        x.b{} = {value}", i % 100)
+        });
+        for (label, copy) in [
+            ("direct", "x.a = x.b1"),
+            ("local", "y = x.b1\n        x.a = y"),
+        ] {
+            let suffix = if errors { "_erroring" } else { "" };
+            measure(
+                c,
+                &format!("loop_field_reads/{label}_{count}{suffix}"),
+                format!(
+                    "class Foo:\n    a: int = 0\n{fields}\n\
+                 def g(x: Foo, flag: bool):\n    return f(x, flag)\n\
+                 def f(x: Foo, flag: bool):\n    x.a = 7\n    while flag:\n{stores}\n        {copy}\n    return x.a"
+                ),
+                if errors { 3 } else { 0 },
+            );
+        }
+    }
+}
+
 /// The fields depend on one another, so splitting the stores would only add work.
 fn loop_carried(c: &mut Criterion) {
     for errors in [false, true] {
@@ -2332,6 +2365,7 @@ criterion_group!(
     method_name_collision,
     constructor_dispatch,
     pandas_method_dispatch,
+    loop_field_reads,
     loop_carried,
     loop_convergence,
     loop_field_stores,

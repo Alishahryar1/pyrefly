@@ -3253,6 +3253,12 @@ pub(crate) enum Binding {
     AssignToAttribute(Box<AssignToAttribute>),
     /// The store and its receiver before the loop. Only the single assigned field is returned.
     AttributeEffect(Idx<Key>, Idx<Key>),
+    /// The receiver of a single attribute load. Solve the field's source, but follow
+    /// the actual receiver for navigation and other walks to the name's definition.
+    FieldRead {
+        source: Idx<Key>,
+        receiver: Idx<Key>,
+    },
     /// The result of assigning to a subscript, used for narrowing.
     AssignToSubscript(Box<(ExprSubscript, Box<ExprOrBinding>)>),
     /// A placeholder binding, used to force the solving of some other `K::Value` (for
@@ -3575,6 +3581,12 @@ impl DisplayWith<Bindings> for Binding {
                 }
                 SuperStyle::Any => write!(f, "SuperInstance::Any"),
             },
+            Self::FieldRead { source, receiver } => write!(
+                f,
+                "FieldRead({}, {})",
+                ctx.display(*source),
+                ctx.display(*receiver)
+            ),
             Self::AttributeEffect(store, receiver) => write!(
                 f,
                 "AttributeEffect({}, {})",
@@ -3714,6 +3726,7 @@ impl Binding {
             | Binding::PromoteForward(target)
             | Binding::ForwardToFirstUse(target) => Some(*target),
             Binding::FlowCheckpoint(checkpoint) => Some(checkpoint.target),
+            Binding::FieldRead { receiver, .. } => Some(*receiver),
             Binding::Expr(..)
             | Binding::StmtExpr(..)
             | Binding::MultiTargetAssign(..)
@@ -3846,6 +3859,7 @@ impl Binding {
             | Binding::PatternMatchClassPositional(_)
             | Binding::PatternMatchClassKeyword(_)
             | Binding::SuperInstance(_)
+            | Binding::FieldRead { .. }
             | Binding::AttributeEffect(..)
             | Binding::AssignToAttribute(_)
             | Binding::UsageLink(_)
