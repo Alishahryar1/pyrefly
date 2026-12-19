@@ -65,6 +65,7 @@ pub mod tuple;
 pub mod type_alias;
 pub mod type_info;
 pub mod type_level_dsl;
+pub mod type_lookup;
 pub(crate) mod type_ord;
 pub mod type_output;
 pub mod type_var;

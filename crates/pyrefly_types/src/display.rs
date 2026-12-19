@@ -1231,6 +1231,17 @@ impl<'a> TypeDisplayContext<'a> {
                     c.fmt_with_type(output, &|t, o| self.fmt_helper_generic(t, false, o))
                 }
             }
+            Type::TypeLookupApplication(lookup) => {
+                output.write_qname(lookup.class.qname(self.env))?;
+                output.write_str("[")?;
+                for (index, arg) in lookup.args.iter().enumerate() {
+                    if index != 0 {
+                        output.write_str(", ")?;
+                    }
+                    self.fmt_helper_generic(arg, false, output)?;
+                }
+                output.write_str("]")
+            }
             Type::TypeLevelDslCall(call)
                 if let TypeLevelDslFunction::MapIntTuples(map) = &call.function =>
             {

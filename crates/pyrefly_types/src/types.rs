@@ -81,6 +81,7 @@ use crate::tuple::Tuple;
 use crate::type_alias::TypeAliasData;
 use crate::type_level_dsl::ShapeDslDiagnostic;
 use crate::type_level_dsl::TypeLevelDslCall;
+use crate::type_lookup::TypeLookupApplication;
 use crate::type_ord::TypeOrd;
 use crate::type_ord::TypeOrdCtx;
 use crate::type_var::Restriction;
@@ -1145,6 +1146,8 @@ pub enum Type {
     /// boundaries; experimental `MapIntTuples` parameter patterns instead expose the ordinary
     /// collection view appropriate to regular or unpacked variadic parameters.
     TypeLevelDslCall(Box<TypeLevelDslCall>),
+    /// A type lookup whose operands have not yet been specialized.
+    TypeLookupApplication(Box<TypeLookupApplication>),
     /// A function declared using the `def` keyword.
     /// Note that the FunctionKind metadata doesn't participate in subtyping, and thus two types with distinct metadata are still subtypes.
     Function(Box<Function>),
@@ -1315,6 +1318,7 @@ impl Visit for Type {
             Type::Callable(x) => x.visit(f),
             Type::Overloaded(x) => x.visit(f),
             Type::TypeLevelDslCall(x) => x.visit(f),
+            Type::TypeLookupApplication(x) => x.args.visit(f),
             Type::Function(x) => x.visit(f),
             Type::BoundMethod(x) => x.visit(f),
             Type::Overload(x) => x.visit(f),
@@ -1378,6 +1382,7 @@ impl VisitMut for Type {
             Type::Callable(x) => x.visit_mut(f),
             Type::Overloaded(x) => x.visit_mut(f),
             Type::TypeLevelDslCall(x) => x.visit_mut(f),
+            Type::TypeLookupApplication(x) => x.args.visit_mut(f),
             Type::Function(x) => x.visit_mut(f),
             Type::BoundMethod(x) => x.visit_mut(f),
             Type::Overload(x) => x.visit_mut(f),
@@ -2850,9 +2855,10 @@ impl Type {
         self.toplevel_func_metadata().map(|meta| &meta.kind)
     }
 
-    /// Returns whether some type annotation expresses a type equivalent to this one. The
-    /// annotation may refer to newly defined classes, such as a callback protocol for a callable
-    /// type that the `Callable` special form cannot express.
+    /// Returns whether an annotation usable in `assert_type` can express an equivalent type.
+    /// This does not include forms that are only allowed in a return annotation, such as
+    /// type lookup applications. The annotation may refer to newly defined classes, such as
+    /// a callback protocol for a callable type that the `Callable` special form cannot express.
     pub fn is_spellable(&self) -> bool {
         !self.any(|ty| match ty {
             Type::Overloaded(_)
@@ -2860,7 +2866,8 @@ impl Type {
             | Type::Module(_)
             | Type::SpecialForm(_)
             | Type::TypeAlias(_)
-            | Type::SuperInstance(_) => true,
+            | Type::SuperInstance(_)
+            | Type::TypeLookupApplication(_) => true,
             Type::Literal(_)
             | Type::LiteralString(_)
             | Type::Callable(_)

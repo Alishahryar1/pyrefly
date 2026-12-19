@@ -608,6 +608,10 @@ impl TypeConverter<'_> {
             // --- Type-level DSL calls are forced at function-call return boundaries ---
             PyreflyType::TypeLevelDslCall(_) => builtin("unknown"),
 
+            // A symbolic lookup can cross a return boundary without being reduced.
+            // TSP does not represent the deferred computation.
+            PyreflyType::TypeLookupApplication(_) => builtin("unknown"),
+
             // --- Named integer packs are internal shape-extension values ---
             PyreflyType::NamedInts(_) => builtin("unknown"),
 

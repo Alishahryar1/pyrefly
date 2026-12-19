@@ -3125,7 +3125,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Type::Annotated(_, _) => acc.push(AttributeBase1::ClassInstance(
                 self.stdlib.generic_alias().clone(),
             )),
-            Type::TypeForm(_) => {
+            Type::TypeForm(_) | Type::TypeLookupApplication(_) => {
                 acc.push(AttributeBase1::ClassInstance(self.stdlib.object().clone()))
             }
             // TODO: check to see which ones should have class representations
