@@ -2107,6 +2107,75 @@ def not_suppressed(holder: Holder) -> None:
 "#,
 );
 
+// A class body takes the definitions of its fields from the flow at its end, and joins only the
+// narrows of the values it shares with the states where its body may raise.
+testcase!(
+    test_with_in_class_body_joins_narrows_where_body_raises,
+    r#"
+from typing import Literal, assert_type
+
+class Suppress:
+    def __enter__(self) -> None: ...
+    def __exit__(self, *args: object) -> bool: ...
+
+class NoSuppress:
+    def __enter__(self) -> None: ...
+    def __exit__(self, *args: object) -> None: ...
+
+def maybe() -> int | None: ...
+
+class Narrowed:
+    x = maybe()
+    with Suppress():
+        assert x is not None
+    assert_type(x, int | None)
+    y: int | str = 1
+    with Suppress():
+        assert isinstance(y, str)
+    assert_type(y, int | str)
+    z = maybe()
+    with NoSuppress():
+        assert z is not None
+    assert_type(z, int)
+
+class Fields:
+    with Suppress():
+        a = 1
+        b = maybe()
+    assert_type(a, Literal[1])
+    assert_type(b, int | None)
+
+class Redefined:
+    x = maybe()
+    x = maybe()
+    with Suppress():
+        assert x is not None
+    assert_type(x, int | None)
+"#,
+);
+
+// A class body joins only the narrows of the states where a `with` statement's body raises, not
+// their values, since its fields take their definitions from the flow at its end, which a join of
+// values would change even for a manager that cannot suppress. So a field read after a suppressing
+// `with` has only the body's value.
+testcase!(
+    bug = "A class body does not see the values where a suppressing `with` body raises",
+    test_with_in_class_body_does_not_join_values_where_body_raises,
+    r#"
+from contextlib import suppress
+from typing import Literal, assert_type
+
+def make() -> int: ...
+
+class Config:
+    value = 0
+    with suppress(ValueError):
+        make()
+        value = 1
+    assert_type(value, Literal[1])
+"#,
+);
+
 // A class body keeps the definitions of its fields from the end of a `with` statement's body, so a
 // manager that cannot suppress an exception changes nothing about them.
 testcase!(

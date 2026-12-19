@@ -859,6 +859,43 @@ def f(x: int | None) -> None:
     }
 }
 
+/// A class body whose `with` statement, under a manager that may suppress, writes `fields` fields,
+/// each before a call that may raise, so that the join of the states where its body raises keeps
+/// the end's value of every field at every call. The erroring cases call `g` wrongly at the first,
+/// middle or last field.
+fn class_fields_in_with(c: &mut Criterion) {
+    for fields in [1200, 4800] {
+        for (case, bad_call) in [
+            ("ok", None),
+            ("error_first", Some(0)),
+            ("error_middle", Some(fields / 2)),
+            ("error_last", Some(fields - 1)),
+        ] {
+            let body = joined(fields, "\n", |i| {
+                let call = if bad_call == Some(i) { "g(1)" } else { "g()" };
+                format!("        a{i} = {i}\n        {call}")
+            });
+            let source = format!(
+                r#"from contextlib import suppress
+
+def g() -> None: ...
+
+class C:
+    with suppress(Exception):
+{body}
+        end = 0
+"#
+            );
+            measure(
+                c,
+                &format!("class_fields_in_with/{case}_{fields}"),
+                source,
+                usize::from(bad_call.is_some()),
+            );
+        }
+    }
+}
+
 /// `functions` functions, each with `depth` nested `for` loops around `calls` calls in the
 /// innermost loop. With `errors`, every call passes an argument of the wrong type.
 fn nested_loops_with_calls(functions: usize, depth: usize, calls: usize, errors: bool) -> String {
@@ -2446,6 +2483,7 @@ criterion_group!(
     smoke,
     guarded_initialization,
     stored_condition_chain,
+    class_fields_in_with,
     nested_loops,
     try_join,
     repeated_overwrites,

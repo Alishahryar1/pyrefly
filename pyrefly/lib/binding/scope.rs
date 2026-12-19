@@ -7776,6 +7776,69 @@ impl<'a> BindingsBuilder<'a> {
         for paths in &mut raised {
             self.reuse_equal_values(paths, |id| at_end(id).and_then(|info| info.value.clone()));
         }
+        // A class body takes the definitions of its fields from the flow at its end, so a path
+        // where the body may raise keeps the end's entries: only the narrows of the values that it
+        // shares with the end join.
+        if self.scopes.in_class_body() {
+            let value = |info: &FlowInfo| info.value.as_ref().map(|value| value.idx);
+            let shares_value = |id: NameId, info: &Option<FlowInfo>| {
+                info.as_ref().is_some_and(|info| {
+                    at_end(id).is_some_and(|at_end| value(at_end) == value(info))
+                })
+            };
+            for paths in &mut raised {
+                let own: SmallMap<NameId, Vec<Option<FlowInfo>>> =
+                    mem::take(&mut paths.names).into_iter().collect();
+                // A name the end writes takes the end's entry where a state gives it another
+                // value, and the state's entry where it does not. A state that the paths did not
+                // write the name in has its entry where the statement started. The projection
+                // can introduce duplicates of the end's entry only.
+                let mut names: Vec<(NameId, Vec<Option<FlowInfo>>)> = end
+                    .entries
+                    .iter()
+                    .map(|(id, end_info)| {
+                        let start;
+                        let states: &[Option<FlowInfo>] = match own.get(id) {
+                            Some(states) => states,
+                            None => {
+                                start = [flow.get(*id).map(|(info, _)| info.clone())];
+                                &start
+                            }
+                        };
+                        let mut infos: Vec<Option<FlowInfo>> = Vec::with_capacity(states.len());
+                        let mut has_end = false;
+                        for info in states {
+                            let info = if shares_value(*id, info) {
+                                info
+                            } else {
+                                end_info
+                            };
+                            if info == end_info {
+                                if has_end {
+                                    continue;
+                                }
+                                has_end = true;
+                            }
+                            infos.push(info.clone());
+                        }
+                        (*id, infos)
+                    })
+                    .collect();
+                // Another name keeps only the entries that have its value at the end.
+                names.extend(
+                    own.into_iter()
+                        .filter(|(id, _)| !end_index.contains_key(id))
+                        .filter_map(|(id, infos)| {
+                            let infos: Vec<Option<FlowInfo>> = infos
+                                .into_iter()
+                                .filter(|info| shares_value(id, info))
+                                .collect();
+                            (!infos.is_empty()).then_some((id, infos))
+                        }),
+                );
+                paths.names = names;
+            }
+        }
         // Where no manager may suppress an exception, the paths where the body may raise are dead,
         // and the join must not depend on their values, which can hold a loop's head and its
         // narrows and so bring them into the loop's fixpoint: each value of a name on such a path

@@ -2865,10 +2865,9 @@ impl<'a> BindingsBuilder<'a> {
                 };
                 // Where the body raises, the code after the statement runs if a manager suppresses
                 // the exception, which depends on the type of `__exit__`: a body whose end is live
-                // joins those states, and leaves that to solving. A class body takes the definitions
-                // of its fields from the flow at its end, which the join would change even for a
-                // manager that cannot suppress, so it does not join them.
-                let joined = reachable && !terminated && body.is_none() && !in_class_body;
+                // joins those states, and leaves that to solving. A class body joins only their
+                // narrows (see `join_suppressed_raises`).
+                let joined = reachable && !terminated && body.is_none();
                 // The managers' exits, which the gates below share, built where one needs them.
                 let mut exits: Option<ManagerExits> = None;
                 if let Some(narrow_entry) = narrow_entry {
