@@ -225,11 +225,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
         let range = subscript.range();
         let root = annotation_root(context);
-        if root != TypeFormContext::ReturnAnnotation {
+        if !matches!(
+            root,
+            TypeFormContext::ReturnAnnotation | TypeFormContext::InitReceiverAnnotation
+        ) {
             let message = if root == TypeFormContext::TypeLookupDefinition {
                 "Lookup signatures cannot contain lookup applications"
             } else {
-                "Type lookups are only allowed in return annotations"
+                "Type lookups are only allowed in return annotations or the receiver of `__init__`"
             };
             return Some(self.error(
                 errors,

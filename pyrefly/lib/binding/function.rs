@@ -625,16 +625,30 @@ impl<'a> BindingsBuilder<'a> {
         class_key: Option<Idx<KeyClass>>,
         method_self_kind: MethodSelfKind,
         has_receiver: bool,
+        is_sync_init: bool,
         override_func: Option<Idx<KeyUndecoratedFunction>>,
         ignore_annotations: bool,
     ) {
+        let has_positional = !x.posonlyargs.is_empty() || !x.args.is_empty();
         let mut self_name = None;
         for x in x.iter_non_variadic_params() {
-            if has_receiver && self_name.is_none() {
+            let is_first = has_receiver && self_name.is_none();
+            if is_first {
                 self_name = Some(x.parameter.name.clone());
             }
+            let name = x.parameter.name.id.clone();
+            let target = if is_first
+                && has_positional
+                && is_sync_init
+                && method_self_kind == MethodSelfKind::Instance
+                && x.parameter.annotation.is_some()
+            {
+                AnnotationTarget::InitReceiver(name)
+            } else {
+                AnnotationTarget::Param(name)
+            };
             self.bind_function_param(
-                AnnotationTarget::Param(x.parameter.name.id.clone()),
+                target,
                 &x.parameter,
                 undecorated_idx,
                 class_key,
@@ -935,6 +949,7 @@ impl<'a> BindingsBuilder<'a> {
         class_key: Option<Idx<KeyClass>>,
         method_self_kind: MethodSelfKind,
         has_receiver: bool,
+        is_sync_init: bool,
         override_func: Option<Idx<KeyUndecoratedFunction>>,
     ) -> (
         YieldsAndReturns,
@@ -950,6 +965,7 @@ impl<'a> BindingsBuilder<'a> {
             class_key,
             method_self_kind,
             has_receiver,
+            is_sync_init,
             override_func,
             false,
         );
@@ -991,6 +1007,7 @@ impl<'a> BindingsBuilder<'a> {
         class_key: Option<Idx<KeyClass>>,
         method_self_kind: MethodSelfKind,
         has_receiver: bool,
+        is_sync_init: bool,
         override_func: Option<Idx<KeyUndecoratedFunction>>,
         ignore_annotations: bool,
     ) -> Option<SelfAssignments> {
@@ -1003,6 +1020,7 @@ impl<'a> BindingsBuilder<'a> {
             class_key,
             method_self_kind,
             has_receiver,
+            is_sync_init,
             override_func,
             ignore_annotations,
         );
@@ -1349,6 +1367,7 @@ impl<'a> BindingsBuilder<'a> {
         let override_func =
             (decorators.is_override && class_key.is_some()).then_some(undecorated_idx);
         debug_assert!(override_func.is_none() || class_key.is_some());
+        let is_sync_init = !is_async && func_name.id == dunder::INIT;
         let (is_return_inferred, self_assignments) = if skips_body {
             self.mark_as_returns_any(func_name, class_key, is_async);
             let self_assignments = self.unchecked_function_body_scope(
@@ -1360,6 +1379,7 @@ impl<'a> BindingsBuilder<'a> {
                 class_key,
                 method_self_kind,
                 has_receiver,
+                is_sync_init,
                 override_func,
                 decorators.has_no_type_check,
             );
@@ -1376,6 +1396,7 @@ impl<'a> BindingsBuilder<'a> {
                 class_key,
                 method_self_kind,
                 has_receiver,
+                is_sync_init,
                 override_func,
             );
             self.analyze_return_type(
@@ -1405,6 +1426,7 @@ impl<'a> BindingsBuilder<'a> {
                     class_key,
                     method_self_kind,
                     has_receiver,
+                    is_sync_init,
                     override_func,
                 );
             if !ignore_unused_parameters {

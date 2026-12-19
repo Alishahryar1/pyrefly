@@ -438,8 +438,10 @@ pub(crate) enum TypeFormContext<'a> {
     FunctionArgument,
     /// Arguments to Generic[] or Protocol[]
     GenericBase,
-    /// Parameter annotation for a function
+    /// Ordinary parameter annotation. The initializer's explicit receiver is tracked separately.
     ParameterAnnotation,
+    /// The receiver of an instance `__init__`, which can specialize the constructed type.
+    InitReceiverAnnotation,
     ParameterArgsAnnotation,
     ParameterKwargsAnnotation,
     ReturnAnnotation,
@@ -1204,6 +1206,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     && matches!(
                         type_form_context,
                         TypeFormContext::ParameterAnnotation
+                            | TypeFormContext::InitReceiverAnnotation
                             | TypeFormContext::ParameterArgsAnnotation
                             | TypeFormContext::ParameterKwargsAnnotation
                             | TypeFormContext::ReturnAnnotation

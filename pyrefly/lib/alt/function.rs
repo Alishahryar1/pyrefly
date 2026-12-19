@@ -181,7 +181,7 @@ impl OverrideCorrespondence {
             AnnotationTarget::Return(_) => Some(Self::Return),
             AnnotationTarget::ArgsParam(_) => Some(Self::Varargs),
             AnnotationTarget::KwargsParam(_) => Some(Self::Kwargs),
-            AnnotationTarget::Param(name) => {
+            AnnotationTarget::Param(name) | AnnotationTarget::InitReceiver(name) => {
                 let params = &def.parameters;
                 if let Some(index) = params.posonlyargs.iter().position(|p| &p.name().id == name) {
                     return Some(Self::PositionalOnly(index));

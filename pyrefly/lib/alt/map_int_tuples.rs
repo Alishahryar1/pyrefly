@@ -325,7 +325,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         type_form_context: TypeFormContext<'_>,
     ) -> Type {
         match type_form_context {
-            TypeFormContext::ParameterAnnotation => self.make_map_int_tuples_parameter_pattern(ty),
+            TypeFormContext::ParameterAnnotation | TypeFormContext::InitReceiverAnnotation => {
+                self.make_map_int_tuples_parameter_pattern(ty)
+            }
             TypeFormContext::ParameterArgsAnnotation => {
                 let Type::Unpack(inner, kind) = ty else {
                     return ty;

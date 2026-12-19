@@ -16,17 +16,13 @@ fn popen_env() -> TestEnv {
         "popen_model",
         "popen_model.pyi",
         r#"
-from enum import Enum
 from typing import Final, IO, Literal, overload
 from typing_extensions import TypeForm
 from shape_extensions import type_lookup
 
-class _Redirect(Enum):
-    PIPE = -1
+PIPE: Final[Literal[-1]] = -1
 
-PIPE: Final = _Redirect.PIPE
-
-type _Pipe = Literal[_Redirect.PIPE]
+type _Pipe = Literal[-1]
 type _RedirectArg = _Pipe | None
 type _On = Literal[True] | None
 type _Off = Literal[False] | None
@@ -62,33 +58,30 @@ class Popen[Mode, InStream, OutStream, ErrStream]:
     stderr: ErrStream
     def communicate(self) -> tuple[Mode | None, Mode | None]: ...
 
-    def __new__[
+    def __init__[
         Text: (Literal[True], Literal[False], None) = None,
         Newlines: (Literal[True], Literal[False], None) = None,
         Encoding: (_Utf8, None) = None,
         Errors: (_Strict, None) = None,
         In: _RedirectArg = None, Out: _RedirectArg = None, Err: _RedirectArg = None,
     ](
-        cls, args: list[str], /, *, text: Text = ..., universal_newlines: Newlines = ...,
+        receiver: Popen[
+            ModeOf[tuple[Text, Newlines, Encoding, Errors]],
+            StreamOf[In, ModeOf[tuple[Text, Newlines, Encoding, Errors]]],
+            StreamOf[Out, ModeOf[tuple[Text, Newlines, Encoding, Errors]]],
+            StreamOf[Err, ModeOf[tuple[Text, Newlines, Encoding, Errors]]],
+        ],
+        args: list[str], /, *, text: Text = ..., universal_newlines: Newlines = ...,
         encoding: Encoding = ..., errors: Errors = ...,
         stdin: In = ..., stdout: Out = ..., stderr: Err = ...,
-    ) -> Popen[
-        ModeOf[tuple[Text, Newlines, Encoding, Errors]],
-        StreamOf[In, ModeOf[tuple[Text, Newlines, Encoding, Errors]]],
-        StreamOf[Out, ModeOf[tuple[Text, Newlines, Encoding, Errors]]],
-        StreamOf[Err, ModeOf[tuple[Text, Newlines, Encoding, Errors]]],
-    ]: ...
-
-class InitPopen[Mode, Stream]:
-    stdin: Stream
-
-    def __init__[Text: (Literal[True], Literal[False], None) = None, In: _RedirectArg = None](
-        receiver: InitPopen[
-            ModeOf[tuple[Text, None, None, None]],  # E: Type lookups are only allowed in return annotations
-            StreamOf[In, ModeOf[tuple[Text, None, None, None]]],  # E: Type lookups are only allowed in return annotations
-        ],
-        args: list[str], /, *, text: Text = ..., stdin: In = ...,
     ) -> None: ...
+
+def __init__(receiver: ModeOf[tuple[None, None, None, None]], /) -> None: ...  # E: Type lookups are only allowed in return annotations
+
+class ReceiverScope:
+    def __init__(self, mode: ModeOf[tuple[None, None, None, None]], /) -> None: ...  # E: Type lookups are only allowed in return annotations
+    def method(self: ModeOf[tuple[None, None, None, None]], /) -> None: ...  # E: Type lookups are only allowed in return annotations
+
 "#,
     );
     env.add_with_path(
@@ -104,7 +97,7 @@ testcase!(
     popen_env(),
     r#"
 from typing import IO, assert_type
-from popen_model import InitPopen, PIPE, Popen
+from popen_model import PIPE, Popen
 
 cmd = ["example"]
 plain = Popen(cmd)
@@ -128,6 +121,9 @@ def dynamic(text: bool, fd: int) -> None:
     Popen(cmd, text=text)  # E: not assignable to any of constraints  # E: Cannot evaluate type lookup
     Popen(cmd, stdin=fd)  # E: not assignable  # E: Cannot evaluate type lookup
 
-InitPopen(cmd, text=True, stdin=PIPE)
+hinted: Popen[str, IO[str], None, None] = Popen(cmd, text=True, stdin=PIPE)
+assert_type(hinted.stdin, IO[str])
+# An expected type must not select text mode when no mode argument was supplied.
+wrong: Popen[str, None, None, None] = Popen(cmd)  # E: not assignable
 "#,
 );

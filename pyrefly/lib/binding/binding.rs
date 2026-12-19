@@ -3917,6 +3917,8 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for AnnotationWithTarget {
 pub(crate) enum AnnotationTarget {
     /// A function parameter with a type annotation
     Param(Name),
+    /// The first positional parameter of an instance `__init__` method.
+    InitReceiver(Name),
     ArgsParam(Name),
     KwargsParam(Name),
     /// A return type annotation on a function. The name is that of the function
@@ -3933,7 +3935,7 @@ pub(crate) enum AnnotationTarget {
 impl Display for AnnotationTarget {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::Param(name) => write!(f, "parameter `{name}`"),
+            Self::Param(name) | Self::InitReceiver(name) => write!(f, "parameter `{name}`"),
             Self::ArgsParam(name) => write!(f, "args `{name}`"),
             Self::KwargsParam(name) => write!(f, "kwargs `{name}`"),
             Self::Return(name) => write!(f, "`{name}` return"),
@@ -3948,6 +3950,7 @@ impl AnnotationTarget {
     pub(crate) fn type_form_context(&self) -> TypeFormContext<'static> {
         match self {
             Self::Param(_) => TypeFormContext::ParameterAnnotation,
+            Self::InitReceiver(_) => TypeFormContext::InitReceiverAnnotation,
             Self::ArgsParam(_) => TypeFormContext::ParameterArgsAnnotation,
             Self::KwargsParam(_) => TypeFormContext::ParameterKwargsAnnotation,
             Self::Return(_) => TypeFormContext::ReturnAnnotation,
