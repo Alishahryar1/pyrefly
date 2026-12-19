@@ -966,6 +966,23 @@ fn test_long_chain_of_narrows() {
     }
 }
 
+// Navigation can stop at one definition, but the same walk must also find both branches
+// when the chain leading back to their join spans several checkpoints.
+#[test]
+fn test_definitions_before_checkpoints() {
+    let code = format!(
+        "def f(c: bool):\n    if c:\n        x = 1\n    else:\n        x = 2\n{}    return x\n",
+        "    assert x is not None\n".repeat(250),
+    );
+    with_bindings(&code, |bindings| {
+        let read = read_at(bindings, "256:12");
+        let mut walk = bindings.use_def();
+        let first = first_end(&mut walk, bindings, read);
+        assert_eq!(definitions_of(&mut walk, bindings, read), ["3:9", "5:9"]);
+        assert_eq!(first_end(&mut walk, bindings, read), first);
+    });
+}
+
 /// The bindings of `code` as a module `main`, for `check`.
 fn with_bindings(code: &str, check: impl FnOnce(&Bindings)) {
     let (handles, state) = mk_multi_file_state(&[("main", code)], Require::Exports, false);

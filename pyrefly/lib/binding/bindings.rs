@@ -4098,10 +4098,6 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Paths that merge into the same entry share its checkpoint and the links to the
     /// preceding checkpoints (see `MAX_FLOW_NARROW_DEPTH`).
-    #[expect(
-        dead_code,
-        reason = "The binder emits checkpoints in a separate change"
-    )]
     pub(crate) fn insert_checkpoint(
         &mut self,
         end: Idx<Key>,

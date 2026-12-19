@@ -5945,6 +5945,23 @@ fn goto_def_after_long_narrow_chain() {
     assert!(report.contains("def f(x: C) -> None:"), "got: {report}");
 }
 
+#[test]
+fn goto_def_of_import_after_long_narrow_chain() {
+    let mut library = String::from(
+        "class Function:\n    restype: object\nclass Library:\n    def __getattr__(self, name: str) -> Function: ...\n\
+         def load() -> Library | None: ...\nlib = load()\nif lib is None:\n    raise ImportError()\n",
+    );
+    for i in 0..150 {
+        library.push_str(&format!("lib.f{i}.restype = {i}\n"));
+    }
+    let main = "from library import lib\nlib\n# ^\n";
+    let report = get_batched_lsp_operations_report(
+        &[("main", main), ("library", &library)],
+        get_test_report,
+    );
+    assert!(report.contains("lib = load()"), "got: {report}");
+}
+
 // A merge before a long chain of narrows still leads back to the parameter.
 #[test]
 fn goto_def_after_merge_and_long_narrow_chain() {

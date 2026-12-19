@@ -254,6 +254,64 @@ fn isinstance_chain(count: usize) -> String {
     )
 }
 
+/// `count` repeated `assert x.a is not None` at module scope: a long chain of narrows of one
+/// attribute of one name, each read of which looks for where the name's value starts. No errors.
+fn repeated_narrows(count: usize) -> String {
+    let asserts = joined(count, "\n", |_| "assert x.a is not None".to_owned());
+    format!("class Foo:\n    a: int | None = None\nx = Foo()\n{asserts}")
+}
+
+/// A function that stores `count` distinct keys of a dict in turn, a long chain of writes whose
+/// facets grow with every store, and returns the first and the last key, demanded by an earlier
+/// function before the body is checked. No errors.
+fn distinct_stores(count: usize) -> String {
+    let stores = joined(count, "\n", |i| format!("    x[\"k{i}\"] = 1"));
+    format!(
+        "def g(x: dict[str, int | None]):\n    return f(x)\n\
+         def f(x: dict[str, int | None]):\n{stores}\n    return x[\"k0\"], x[\"k{}\"]",
+        count - 1
+    )
+}
+
+/// A function whose loop body makes `count` identical writes to one attribute, then writes
+/// another, demanded by an earlier function before its body: the entries of the loop body form one
+/// strongly connected component. No errors.
+fn loop_of_identical_stores(count: usize) -> String {
+    let stores = joined(count, "\n", |_| "        x.b = 1".to_owned());
+    format!(
+        "class Foo:\n    a: int = 0\n    b: int = 0\n\
+         def g(x: Foo, flag: bool):\n    return f(x, flag)\n\
+         def f(x: Foo, flag: bool):\n    x.a = 7\n    while flag:\n{stores}\n        x.a = 2\n    return x.a"
+    )
+}
+
+/// A function whose loop body narrows one attribute `count` times, then writes it, demanded by an
+/// earlier function before its body: each read in the loop looks for where the name's value starts,
+/// at the loop's head. No errors.
+fn loop_of_repeated_narrows(count: usize) -> String {
+    let asserts = joined(count, "\n", |_| "        assert x.a is not None".to_owned());
+    format!(
+        "class Foo:\n    a: int | None = None\n\
+         def g(x: Foo, items: list[int]):\n    return f(x, items)\n\
+         def f(x: Foo, items: list[int]):\n    for _ in items:\n{asserts}\n        x.a = None\n    return x.a"
+    )
+}
+
+/// A function made of `count` consecutive copies of `statement`, each of which writes one attribute
+/// with the value in place of `{value}`, demanded by an earlier function before its body: each copy
+/// joins its paths into the name's chain. With `erroring`, each write assigns a value of the wrong
+/// type and is reported.
+fn joined_writes(count: usize, statement: &str, erroring: bool) -> String {
+    let value = if erroring { "\"\"" } else { "1" };
+    let statements = joined(count, "\n", |_| statement.replace("{value}", value));
+    format!(
+        "from contextlib import nullcontext, suppress\n\
+         class Foo:\n    a: int = 0\n\
+         def g(x: Foo, c: bool):\n    return f(x, c)\n\
+         def f(x: Foo, c: bool):\n{statements}\n    return x.a"
+    )
+}
+
 /// A `*args: Any` function invoked with `count` positional int literals. Gradual
 /// typing accepts the call, so no errors.
 fn variadic_any_call(count: usize) -> String {
@@ -1182,6 +1240,55 @@ fn union_narrowing(c: &mut Criterion) {
 
 fn isinstance_narrowing(c: &mut Criterion) {
     measure(c, "isinstance_chain_64", isinstance_chain(64), 0);
+}
+
+fn narrow_chains(c: &mut Criterion) {
+    measure(c, "repeated_narrows_4000", repeated_narrows(4000), 0);
+    measure(c, "distinct_stores_5000", distinct_stores(5000), 0);
+    for (label, statement, writes) in [
+        (
+            "with_nullcontext",
+            "    with nullcontext():\n        x.a = {value}",
+            1,
+        ),
+        (
+            "with_suppress",
+            "    with suppress(Exception):\n        x.a = {value}",
+            1,
+        ),
+        (
+            "if_else",
+            "    if c:\n        x.a = {value}\n    else:\n        x.a = {value}",
+            2,
+        ),
+    ] {
+        measure(
+            c,
+            &format!("{label}_writes_2000"),
+            joined_writes(2000, statement, false),
+            0,
+        );
+        measure(
+            c,
+            &format!("{label}_writes_2000_erroring"),
+            joined_writes(2000, statement, true),
+            2000 * writes,
+        );
+    }
+    for count in [5000, 10000, 40000] {
+        measure(
+            c,
+            &format!("loop_of_identical_stores_{count}"),
+            loop_of_identical_stores(count),
+            0,
+        );
+        measure(
+            c,
+            &format!("loop_of_repeated_narrows_{count}"),
+            loop_of_repeated_narrows(count),
+            0,
+        );
+    }
 }
 
 fn vararg_call(c: &mut Criterion) {
@@ -2351,6 +2458,7 @@ criterion_group!(
     type_parameter_defaults,
     union_narrowing,
     isinstance_narrowing,
+    narrow_chains,
     vararg_call,
     typevar_mapping,
     dict_from_pairs,

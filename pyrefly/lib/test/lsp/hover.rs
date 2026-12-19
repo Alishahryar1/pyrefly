@@ -32,6 +32,7 @@ use crate::state::lsp::FindPreference;
 use crate::state::require::Require;
 use crate::state::state::State;
 use crate::test::util::TestEnv;
+use crate::test::util::code_after_long_narrow_chain;
 use crate::test::util::extract_cursors_for_test;
 use crate::test::util::get_batched_lsp_operations_report;
 use crate::test::util::get_batched_lsp_operations_report_allow_error;
@@ -6293,6 +6294,82 @@ fn hover_type_sources_of_attribute_after_narrows_of_another() {
         String::from("class C:\n    a: int | None\n    b: int | None\ndef f(x: C) -> None:\n");
     code.push_str("    assert x.a is not None\n");
     for _ in 0..20 {
+        code.push_str("    assert x.b is not None\n");
+    }
+    code.push_str("    x.a\n#     ^\n");
+    let report =
+        get_batched_lsp_operations_report(&[("main", &code)], |state, handle, position| {
+            match get_hover(&state.transaction(), handle, position, false) {
+                Some(Hover {
+                    contents: Contents::MarkupContent(markup),
+                    ..
+                }) => markup.value,
+                _ => "None".to_owned(),
+            }
+        });
+    // Only the narrow of `x.a` is a source of its type.
+    assert!(report.contains("`x.a is not None`"), "got: {report}");
+    assert!(!report.contains("x.b"), "got: {report}");
+}
+
+#[test]
+fn hover_after_writes_at_checkpoint_boundary() {
+    for writes in [99, 100, 199, 200] {
+        let code = format!(
+            "def f() -> dict[str, int]:\n    foo: dict[str, int] = {{}}\n{}    return foo\n#          ^\n",
+            "    foo['x'] = 1\n".repeat(writes)
+        );
+        let report =
+            get_batched_lsp_operations_report(&[("main", &code)], |state, handle, position| {
+                match get_hover(&state.transaction(), handle, position, false) {
+                    Some(Hover {
+                        contents: Contents::MarkupContent(markup),
+                        ..
+                    }) => markup.value,
+                    _ => "None".to_owned(),
+                }
+            });
+        assert!(
+            report.contains("(variable) foo: dict[str, int]"),
+            "{writes}: {report}"
+        );
+        assert!(
+            !report.contains("Inferred from first use"),
+            "{writes}: {report}"
+        );
+    }
+}
+
+#[test]
+fn hover_type_sources_after_long_narrow_chain() {
+    let code = code_after_long_narrow_chain("    x\n#   ^\n");
+    let report =
+        get_batched_lsp_operations_report(&[("main", &code)], |state, handle, position| {
+            match get_hover(&state.transaction(), handle, position, false) {
+                Some(Hover {
+                    contents: Contents::MarkupContent(markup),
+                    ..
+                }) => markup.value,
+                _ => "None".to_owned(),
+            }
+        });
+    // The sources list the latest narrows and count the earlier ones, back through the chain's
+    // checkpoints to its first narrow.
+    assert!(report.contains("x: C"), "got: {report}");
+    assert!(report.contains("`x.a149 is not None`"), "got: {report}");
+    assert!(!report.contains("`x.a0 is not None`"), "got: {report}");
+    assert!(
+        report.contains("Narrowed by 140 earlier conditions"),
+        "got: {report}"
+    );
+}
+
+#[test]
+fn hover_type_sources_of_attribute_after_long_narrow_chain() {
+    let mut code =
+        String::from("class C:\n    a: int | None\n    b: int | None\ndef f(x: C) -> None:\n");
+    code.push_str("    assert x.a is not None\n");
+    for _ in 0..300 {
         code.push_str("    assert x.b is not None\n");
     }
     code.push_str("    x.a\n#     ^\n");

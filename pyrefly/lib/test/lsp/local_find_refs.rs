@@ -1661,3 +1661,65 @@ def foo(bar, c):
                ^^^"#;
     assert_eq!(report.matches(references).count(), 3, "{report}");
 }
+
+// Every use of a name after a long chain of writes that starts at a merge is found from the
+// definition, and the definition from every use.
+#[test]
+fn find_refs_after_merge_and_long_chain_of_writes() {
+    const N: usize = 197;
+    let mut code = String::from(
+        "class Foo:\n    a: int | None\n    b: int | None\n    c: int\n\n\
+         def f(x: Foo, flag: bool) -> None:\n#     ^\n    if flag:\n        assert x.a is not None\n    \
+         else:\n        assert x.b is not None\n",
+    );
+    for _ in 0..N {
+        code.push_str("    x.c = 0\n");
+    }
+    code.push_str("    x\n#   ^\n");
+    let report =
+        get_batched_lsp_operations_report(&[("main", &code)], |state, handle, position| {
+            let ranges = state.transaction().find_local_references(
+                handle,
+                position,
+                ReferenceOptions::all(true),
+            );
+            format!("References: {}", ranges.len())
+        });
+    // The parameter, the two narrows, the writes and the last use, from both cursors.
+    assert_eq!(
+        report.matches(&format!("References: {}", N + 4)).count(),
+        2,
+        "got: {report}"
+    );
+}
+
+// The parameter and every write still refer to the same name across merges and checkpoints.
+#[test]
+fn find_refs_after_long_chain_of_writes_and_merges() {
+    const N: usize = 5200;
+    let mut code = String::from(
+        "class Foo:\n    a: int | None\n    c: int\n\ndef f(x: Foo, flag: bool) -> None:\n",
+    );
+    for i in 0..N {
+        if i % 50 == 49 {
+            code.push_str("    if flag:\n        x.a = 1\n");
+        } else {
+            code.push_str("    x.c = 0\n");
+        }
+    }
+    code.push_str("    x\n#   ^\n");
+    let report =
+        get_batched_lsp_operations_report(&[("main", &code)], |state, handle, position| {
+            let ranges = state.transaction().find_local_references(
+                handle,
+                position,
+                ReferenceOptions::all(true),
+            );
+            format!("References: {}", ranges.len())
+        });
+    // The parameter, the writes and the last use.
+    assert!(
+        report.contains(&format!("References: {}", N + 2)),
+        "got: {report}"
+    );
+}

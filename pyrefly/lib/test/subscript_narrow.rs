@@ -734,10 +734,9 @@ def test(xs: list[C]) -> bool:
 "#,
 );
 
-// This test verifies behavior related to MAX_FLOW_NARROW_DEPTH in scope.rs.
-// By assigning to the same key repeatedly, we increment the narrow depth.
-// After exceeding the depth limit (100), the narrow chain is broken to prevent
-// stack overflow during solving: the next narrow narrows the base type.
+// Assignments to the same key form a chain of narrows longer than `MAX_FLOW_NARROW_DEPTH` in
+// scope.rs, past which the binder inserts a checkpoint that keeps the chain's narrows, of the last
+// key written and of the first.
 testcase!(
     test_many_consecutive_subscript_assigns,
     r#"
@@ -745,6 +744,7 @@ from typing import Literal, assert_type
 
 def test() -> None:
     d: dict[str, int] = {}
+    d["early"] = 0
     d["k"] = 0
     d["k"] = 1
     d["k"] = 2
@@ -850,9 +850,8 @@ def test() -> None:
     d["k"] = 102
     d["k"] = 103
     d["k"] = 104
-    # The 101st assignment exceeds the narrow depth limit (100), so it narrows
-    # `int`, starting a new chain that the later assignments continue.
     assert_type(d["k"], Literal[104])
+    assert_type(d["early"], Literal[0])
 "#,
 );
 
