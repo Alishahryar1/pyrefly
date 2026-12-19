@@ -35,6 +35,7 @@ use pyrefly_types::quantified::QuantifiedKind;
 use pyrefly_types::quantified::QuantifiedOrigin;
 use pyrefly_types::read_only::ReadOnlyReason;
 use pyrefly_types::special_form::SpecialForm;
+use pyrefly_types::tuple::Tuple;
 use pyrefly_types::type_info::TypeInfo;
 use pyrefly_types::type_var::Restriction;
 use pyrefly_types::types::AnyStyle;
@@ -544,6 +545,8 @@ struct PropertyAttr {
 enum AttributeBase1 {
     EnumLiteral(LitEnum),
     LiteralString,
+    /// Preserve the empty shape until we know which tuple member is requested.
+    EmptyTuple(ClassType),
     LiteralAlias(Box<Type>),
     ClassInstance(ClassType),
     /// A function with a precise `__wrapped__` attribute and ordinary function behavior.
@@ -779,7 +782,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         candidates: &mut SmallSet<Name>,
     ) {
         match base {
-            AttributeBase1::ClassInstance(class) => {
+            AttributeBase1::ClassInstance(class) | AttributeBase1::EmptyTuple(class) => {
                 self.add_class_fields(class.class_object(), candidates);
             }
             AttributeBase1::WrappedFunction(class, _) => {
@@ -2062,7 +2065,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     base,
                 )),
             },
-            AttributeBase1::ClassInstance(class) => {
+            AttributeBase1::EmptyTuple(_) if *attr_name == dunder::ITER => {
+                let tuple = self.stdlib.tuple(self.heap.mk_never());
+                self.lookup_attr_static1(AttributeBase1::ClassInstance(tuple), attr_name, acc);
+            }
+            AttributeBase1::ClassInstance(class) | AttributeBase1::EmptyTuple(class) => {
                 // Special handling for nn.ModuleDict with TypedDict type argument
                 if let Some(attr) = self.try_nn_module_dict_attr(class, attr_name) {
                     acc.found_class_attribute(FoundClassAttribute::synthesized(attr), base);
@@ -2543,6 +2550,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
             }
             AttributeBase1::ClassInstance(cls)
+            | AttributeBase1::EmptyTuple(cls)
             | AttributeBase1::WrappedFunction(cls, _)
             | AttributeBase1::SelfType(cls)
             | AttributeBase1::EnumLiteral(LitEnum { class: cls, .. })
@@ -2753,7 +2761,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// type from the attribute base of its bound.
     fn quantified_bound_class(&self, bound: AttributeBase1) -> Option<ClassType> {
         match bound {
-            AttributeBase1::ClassInstance(cls) => Some(cls),
+            AttributeBase1::ClassInstance(cls) | AttributeBase1::EmptyTuple(cls) => Some(cls),
             AttributeBase1::TypedDict(typed_dict) => Some(
                 self.stdlib.dict(
                     self.stdlib.str().clone().to_type(),
@@ -2780,7 +2788,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // Preserve each bound's descriptor binding behavior. Use Self so
             // classmethod results refer to the class, not type[Receiver].
             return Some(match bound {
-                AttributeBase1::ClassInstance(cls) => {
+                AttributeBase1::ClassInstance(cls) | AttributeBase1::EmptyTuple(cls) => {
                     AttributeBase1::SelfType(self.as_class_type_unchecked(cls.class_object()))
                 }
                 AttributeBase1::ClassObject(cls) | AttributeBase1::GenericAlias(cls) => {
@@ -2883,6 +2891,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Type::IntTuple(int_tuple) => acc.push(AttributeBase1::ClassInstance(
                 self.erase_tuple_type(int_tuple.to_tuple(self)),
             )),
+            Type::Tuple(tuple) if matches!(&tuple, Tuple::Concrete(elts) if elts.is_empty()) => {
+                acc.push(AttributeBase1::EmptyTuple(self.erase_tuple_type(tuple)))
+            }
             Type::Tuple(tuple) => {
                 acc.push(AttributeBase1::ClassInstance(self.erase_tuple_type(tuple)))
             }
@@ -3875,6 +3886,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) {
         let receiver = match base1 {
             AttributeBase1::ClassInstance(cls)
+            | AttributeBase1::EmptyTuple(cls)
             | AttributeBase1::SelfType(cls)
             | AttributeBase1::Quantified(_, cls)
             | AttributeBase1::EnumLiteral(LitEnum { class: cls, .. }) => Some(*cls.class_object()),
@@ -3925,6 +3937,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     ) {
         match base1 {
             AttributeBase1::ClassInstance(class)
+            | AttributeBase1::EmptyTuple(class)
             | AttributeBase1::SelfType(class)
             | AttributeBase1::EnumLiteral(LitEnum { class, .. })
             | AttributeBase1::Quantified(_, class) => {

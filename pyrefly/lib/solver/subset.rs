@@ -1564,6 +1564,10 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                     Err(SubsetError::Other)
                 }
             }
+            // A tuple with no possible element values can only be empty.
+            (Tuple::Unbounded(l), Tuple::Concrete(elts)) if l.is_never() && elts.is_empty() => {
+                Ok(())
+            }
             (Tuple::Unbounded(l), _) if l.is_any() => Ok(()),
             (_, Tuple::Unbounded(u)) if u.is_any() => Ok(()),
             (Tuple::Concrete(lelts), Tuple::Unbounded(u)) => {

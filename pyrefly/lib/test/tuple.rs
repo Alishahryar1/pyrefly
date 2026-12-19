@@ -72,8 +72,32 @@ def foo(x: tuple[int, str], y: tuple[int, ...], z: tuple[int, *tuple[str, ...], 
 testcase!(
     test_empty_tuple,
     r#"
-from typing import assert_type
+from typing import Iterator, Never, assert_type
+
 assert_type((), tuple[()])
+assert_type(iter(()), Iterator[Never])
+
+def empty(t: tuple[()]) -> Iterator[str]:
+    assert_type(t.__iter__(), Iterator[Never])
+    assert_type(t.__lt__((1,)), bool)
+    values: list[int] = list(t)
+    values.append(1)
+    copy: tuple[int, ...] = t.__class__(values)
+    return iter(t)
+"#,
+);
+
+testcase!(
+    test_never_tuple_is_empty,
+    r#"
+from typing import Never
+
+def f(xs: tuple[Never, ...]):
+    empty: tuple[()] = xs
+    nonempty: tuple[int] = xs  # E: is not assignable to
+
+a: tuple[()] = tuple()
+b: tuple[()] = tuple(iter(()))
 "#,
 );
 
