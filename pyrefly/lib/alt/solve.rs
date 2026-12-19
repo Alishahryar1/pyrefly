@@ -8642,16 +8642,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             Binding::Exhaustive(x) => self.binding_to_type_exhaustive(&x.narrow_entries),
             Binding::SuppressedException(x) => {
-                let body_terminates = x.body.is_none_or(|body| self.get_idx(body).ty().is_never());
-                if body_terminates
-                    && !x
-                        .exits
-                        .iter()
-                        .any(|exit| self.exit_may_suppress(self.get_idx(exit).ty()))
-                {
-                    self.heap.mk_never()
+                let suppressed = x
+                    .exits
+                    .iter()
+                    .any(|exit| self.exit_may_suppress(self.get_idx(exit).ty()));
+                let end_live = x.end.is_some_and(|end| !self.get_idx(end).ty().is_never());
+                let live = if x.when_suppressed {
+                    suppressed || end_live
                 } else {
+                    !suppressed || end_live
+                };
+                if live {
                     self.heap.mk_none()
+                } else {
+                    self.heap.mk_never()
                 }
             }
             Binding::BranchTest(x) => {

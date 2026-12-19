@@ -1009,8 +1009,14 @@ pub(crate) enum Key {
     /// Whether a context manager of the `with` statement at this range may suppress an
     /// exception, which decides whether the code after it runs where its body raised.
     SuppressedException(TextRange),
-    /// A suppression-only query for a narrow view, separate from normal with completion.
-    SuppressionNarrow(TextRange),
+    /// Whether the end of the body of the `with` statement at this range reaches the code after
+    /// it, when the end may be dead: where the end is live, or where no context manager may
+    /// suppress an exception, so that the code after the statement is dead and keeps the end's
+    /// values.
+    WithEnd(TextRange),
+    /// Whether the code after the `with` statement at this range runs, when its body may end
+    /// dead: where a manager may suppress an exception or the end is live.
+    AfterWith(TextRange),
     /// The value, the second key, of a path that the join of the statement at this range takes
     /// only where the path's key, the first, is not `Never` (see `Binding::Gated`).
     Gated(Box<(Idx<Key>, Idx<Key>, TextRange)>),
@@ -1074,7 +1080,7 @@ impl Ranged for Key {
             Self::Delete(r) => *r,
             Self::PatternNarrow(r) => *r,
             Self::Exhaustive(_, r) => *r,
-            Self::SuppressedException(r) | Self::SuppressionNarrow(r) => *r,
+            Self::SuppressedException(r) | Self::WithEnd(r) | Self::AfterWith(r) => *r,
             Self::Gated(x) => x.2,
             Self::FlowTermination(r) => *r,
             Self::LoopDeletion(x) => x.1,
@@ -1161,7 +1167,10 @@ impl DisplayWith<Module> for Key {
             Self::SuppressedException(r) => {
                 write!(f, "Key::SuppressedException({})", ctx.display(r))
             }
-            Self::SuppressionNarrow(r) => write!(f, "Key::SuppressionNarrow({})", ctx.display(r)),
+            Self::WithEnd(r) => {
+                write!(f, "Key::WithEnd({})", ctx.display(r))
+            }
+            Self::AfterWith(r) => write!(f, "Key::AfterWith({})", ctx.display(r)),
             Self::Gated(x) => write!(f, "Key::Gated({:?} {:?} {})", x.0, x.1, ctx.display(&x.2)),
             Self::FlowTermination(r) => write!(f, "Key::FlowTermination({})", ctx.display(r)),
             Self::LoopDeletion(x) => {
@@ -2945,17 +2954,20 @@ impl ManagerExits {
     }
 }
 
-/// Data for the reachability of the code following a `with` statement whose body
-/// raised, or may have raised before executing a terminating jump.
+/// Whether the code after a `with` statement sees the states where its body may raise, or the end
+/// of its body. With `when_suppressed`, this solves to `Never` unless a manager may suppress an
+/// exception or `end` is live: the code after the statement runs. Without it, this solves to
+/// `Never` unless `end` is live or no manager may suppress an exception: the end's values reach
+/// the code after the statement, which is dead in the second case and keeps them.
 #[derive(Clone, Debug)]
 pub(crate) struct SuppressedException {
     /// The managers that may suppress the exception. Any one of them suppressing it is enough for
     /// control flow to resume.
     pub(crate) exits: ManagerExits,
-    /// Set when the body did not syntactically terminate but ended in an expression
-    /// that may have type `Never` (e.g. a `NoReturn` call or a nested `with`). The body
-    /// only terminates if this solves to `Never`.
-    pub(crate) body: Option<Idx<Key>>,
+    pub(crate) when_suppressed: bool,
+    /// The termination key of the end of the statement's body, which is live unless it solves to
+    /// `Never`, or `None` where the end is dead.
+    pub(crate) end: Option<Idx<Key>>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -3698,11 +3710,11 @@ impl DisplayWith<Bindings> for Binding {
                     }
                     write!(f, "{}", ctx.display(idx))?;
                 }
-                write!(f, "], ")?;
-                match x.body {
-                    Some(body) => write!(f, "{})", ctx.display(body)),
-                    None => write!(f, "terminated)"),
+                write!(f, "], {}", x.when_suppressed)?;
+                if let Some(end) = x.end {
+                    write!(f, ", {}", ctx.display(end))?;
                 }
+                write!(f, ")")
             }
             Self::BranchTest(x) => {
                 write!(f, "BranchTest({}, ", m.display(&x.test))?;

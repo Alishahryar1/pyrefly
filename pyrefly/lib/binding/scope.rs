@@ -2569,8 +2569,6 @@ fn captured_writes(body: &[Stmt]) -> SmallSet<Name> {
 /// An active `with` body.
 #[derive(Clone, Debug)]
 struct WithBlock {
-    /// Whether the body has encountered a live statement that may raise.
-    may_raise: bool,
     /// The number of the scope's `raise_regions` open when the statement's first manager was
     /// entered, before the statement's own regions.
     raise_regions_depth: usize,
@@ -3541,35 +3539,21 @@ impl Scopes {
             "a `with` body starts inside its statement's regions"
         );
         scope.with_blocks.push(WithBlock {
-            may_raise: false,
             raise_regions_depth,
             managers,
         });
     }
 
-    /// Exit a with block, whose managers' exits run once its body is done, innermost first, and
-    /// return whether an operation in its body may have raised. The managers before one may
-    /// suppress what its exit raises, so the exits raise in all of the statement's regions but
-    /// the last, which is its last manager's.
-    pub(crate) fn exit_with(&mut self) -> bool {
+    /// Exit a with block, whose managers' exits run once its body is done, innermost first. The
+    /// managers before one may suppress what its exit raises, so the exits raise in all of the
+    /// statement's regions but the last, which is its last manager's.
+    pub(crate) fn exit_with(&mut self) {
         let block = self
             .current_mut()
             .with_blocks
             .pop()
             .expect("exit_with must match an active with body");
         self.raise_point_after_jump(Op::WithExit, block.raise_regions_depth + block.managers - 1);
-        block.may_raise
-    }
-
-    /// Record a live statement that may raise in every active `with` body. An exception
-    /// propagates through nested context managers until one of them suppresses it.
-    pub(crate) fn record_may_raise_in_with(&mut self) {
-        if self.current().flow.facts.has_terminated {
-            return;
-        }
-        for block in &mut self.current_mut().with_blocks {
-            block.may_raise = true;
-        }
     }
 
     /// Enter a finally block (PEP 765).
@@ -3713,18 +3697,6 @@ impl Scopes {
         });
     }
 
-    /// Note that the body of the innermost `try` statement with raise points is bound: its
-    /// `except` clauses do not catch what its `else` and `except` clauses raise.
-    pub(crate) fn finish_raise_region_body(&mut self) {
-        let scope = self.current_mut();
-        let count = scope.flow.raise_point_count();
-        scope
-            .raise_regions
-            .last_mut()
-            .expect("`finish_raise_region_body` must match `enter_raise_region`")
-            .body_end = Some(count);
-    }
-
     /// Stop keeping the raise points of the innermost `with` statement, whose body and exits are
     /// bound. Each of its `managers` started a region once it was entered, which has the points of
     /// assigning its target, of evaluating, entering and assigning the managers after it, of the
@@ -3742,6 +3714,18 @@ impl Scopes {
             .collect();
         raises.reverse();
         raises
+    }
+
+    /// Note that the body of the innermost `try` statement with raise points is bound: its
+    /// `except` clauses do not catch what its `else` and `except` clauses raise.
+    pub(crate) fn finish_raise_region_body(&mut self) {
+        let scope = self.current_mut();
+        let count = scope.flow.raise_point_count();
+        scope
+            .raise_regions
+            .last_mut()
+            .expect("`finish_raise_region_body` must match `enter_raise_region`")
+            .body_end = Some(count);
     }
 
     /// Stop keeping the raise points of the innermost statement with raise points.
@@ -5973,18 +5957,6 @@ impl Scopes {
         self.current().flow.facts.terminated_by_raise
     }
 
-    /// Control flow leaving a `with` body may resume after the `with` if the context
-    /// manager suppresses the exception, which we only know once we know the type of
-    /// `__exit__`. Make the flow live again, deferring termination calculation to
-    /// the solving stage.
-    pub(crate) fn resume_after_with(&mut self, last_statement_key: Idx<Key>) {
-        let flow = &mut self.current_mut().flow;
-        flow.facts.has_terminated = false;
-        flow.facts.terminated_by_raise = false;
-        flow.facts.is_definitely_unreachable = false;
-        flow.facts.last_stmt_expr = Some(last_statement_key);
-    }
-
     /// Whenever we enter the scope of a method *and* we see a matching
     /// parameter, we record the name of it so that we can detect `self` assignments
     /// that might define class fields.
@@ -7693,14 +7665,15 @@ impl<'a> BindingsBuilder<'a> {
         idx
     }
 
-    /// Join the end of a `with` statement's body, which is live, with the states where its later
-    /// context managers and its body may raise, which the code after the statement runs in if a
-    /// manager suppresses the exception. `raises` has the states of each region (see
-    /// `exit_with_raise_regions`), the first manager's first, with the range of its key: the
-    /// managers up to its own, whose context expressions are at `contexts`, may suppress them, so
-    /// those paths end at the key, which solves to `Never` if none of them can suppress an
-    /// exception, and the join drops them then. `entry`, where the first manager was entered, is
-    /// the innermost open checkpoint.
+    /// Join the end of a `with` statement's body with the states where its later context managers
+    /// and its body may raise, which the code after the statement runs in if a manager suppresses
+    /// the exception. `raises` has the states of each region (see `exit_with_raise_regions`), the
+    /// first manager's first, with the range of its key: the managers up to its own, whose context
+    /// expressions are at `contexts`, may suppress them, so those paths end at the key, which
+    /// solves to `Never` if none of them can suppress an exception, and the join drops them then.
+    /// `entry`, where the first manager was entered, is the innermost open checkpoint. Return the
+    /// exits of the managers that may suppress what the statement raises, those up to the last
+    /// region with raise points, or `None` if nothing there may raise.
     pub(crate) fn join_suppressed_raises(
         &mut self,
         entry: &Checkpoint,
@@ -7708,20 +7681,26 @@ impl<'a> BindingsBuilder<'a> {
         contexts: &[TextRange],
         kind: IsAsync,
         range: TextRange,
-    ) {
-        if raises.iter().all(|(raises, _)| raises.0.is_none()) {
-            return;
-        }
+    ) -> Option<ManagerExits> {
+        let suppressing = raises.iter().rposition(|(raises, _)| raises.0.is_some())? + 1;
+        let exits = ManagerExits::new(self.context_exits(&contexts[..suppressing], kind));
+        // The end of the body is dead after a jump, a `raise` or a definite exit, such as a loop
+        // that always runs and whose body returns, and otherwise live unless it ends in a statement
+        // whose termination key solves to `Never`.
+        let flow = &self.scopes.current().flow;
+        let end_dead = flow.facts.has_terminated || flow.facts.is_definitely_unreachable;
+        let end_key = if end_dead {
+            None
+        } else {
+            flow.facts.last_stmt_expr
+        };
+        let end_live = !end_dead && end_key.is_none();
         // A statement that wrote nothing, on its way to its end or to any point where it may raise,
-        // may raise only in the state it started in, which its end has too, so the join would
-        // change nothing.
-        if self
-            .scopes
-            .current()
-            .flow
-            .written_since(entry.mark)
-            .next()
-            .is_none()
+        // may raise only in the state it started in, which its end has too, so joining those states
+        // changes nothing but the end's termination key: the code after the statement runs where
+        // that end is live or a manager may suppress.
+        if !end_dead
+            && flow.written_since(entry.mark).next().is_none()
             && raises.iter().all(|(raises, _)| {
                 raises
                     .0
@@ -7729,28 +7708,55 @@ impl<'a> BindingsBuilder<'a> {
                     .is_none_or(|values| values.names.is_empty() && values.unwritten.is_empty())
             })
         {
-            return;
+            if let Some(end) = end_key {
+                let after = self.insert_binding(
+                    Key::AfterWith(range),
+                    Binding::SuppressedException(Box::new(SuppressedException {
+                        exits: exits.clone(),
+                        when_suppressed: true,
+                        end: Some(end),
+                    })),
+                );
+                self.scopes.current_mut().flow.facts.last_stmt_expr = Some(after);
+            }
+            return Some(exits);
         }
-        let exits = ManagerExits::new(self.context_exits(contexts, kind));
         let suppression = |k: usize| SuppressedException {
             exits: exits.prefix(k + 1),
-            body: None,
+            when_suppressed: true,
+            end: None,
         };
         let raises: Vec<(RaiseValues, TextRange, SuppressedException)> = raises
             .into_iter()
             .enumerate()
             .filter_map(|(k, (raises, key_range))| Some((raises.0?, key_range, suppression(k))))
             .collect();
-        let Some((first, _, _)) = raises.first() else {
-            return;
-        };
+        let (first, _, _) = raises
+            .first()
+            .expect("the last region with raise points has values");
         // Every region starts where the first manager was entered.
         let base = first.facts.clone();
         let scope = self.scopes.current_mut();
-        let end = Delta {
+        let mut end = Delta {
             entries: scope.flow.take_since(entry.mark),
             facts: mem::take(&mut scope.flow.facts),
         };
+        // Where the end of the body may be dead, the code after the statement runs through the end
+        // only where that end is live, and otherwise only where a manager suppresses an exception.
+        // Where neither holds, the code is dead, and it keeps the values at the end of the body,
+        // rather than being typed `Never` as the code after a merge none of whose branches is
+        // reachable is. So the end's values join under a key that solves to `Never` exactly where
+        // a manager may suppress and the end is dead (see `SuppressedException`).
+        let guard = (!end_live).then(|| {
+            self.insert_binding(
+                Key::WithEnd(range),
+                Binding::SuppressedException(Box::new(SuppressedException {
+                    exits: exits.clone(),
+                    when_suppressed: false,
+                    end: end_key,
+                })),
+            )
+        });
         let mut raised = Vec::new();
         for (values, key_range, suppression) in raises {
             let suppresses = self.insert_binding(
@@ -7891,111 +7897,31 @@ impl<'a> BindingsBuilder<'a> {
                 checkpoints: ThinVec::new(),
             };
         }
+        // The end's guard makes no code live: the code after the statement is live where a manager
+        // may suppress an exception or the end itself is.
+        let after = (!end_live).then(|| {
+            self.insert_binding(
+                Key::AfterWith(range),
+                Binding::SuppressedException(Box::new(SuppressedException {
+                    exits: exits.clone(),
+                    when_suppressed: true,
+                    end: end_key,
+                })),
+            )
+        });
+        // The end joins under its guard as a path that is live for the join alone. The states
+        // where the body raises took the end's facts as they were, which they keep.
+        if let Some(guard) = guard {
+            end.facts.has_terminated = false;
+            end.facts.terminated_by_raise = false;
+            end.facts.is_definitely_unreachable = false;
+            end.facts.last_stmt_expr = Some(guard);
+        }
         let paths = iter::once(MergePath::new(end, Unwritten::AtMark))
             .chain(raised.into_iter().map(RaisePaths::into_merge_path))
             .collect();
-        self.merge_flow(base, paths, range, MergeStyle::Exclusive, None);
-    }
-
-    /// Join only new plain narrows of unchanged local values with the suppression baseline.
-    /// Assignments, facets, initialization, and continuation state are left untouched.
-    pub(crate) fn merge_with_narrows(
-        &mut self,
-        entry: &Checkpoint,
-        excluded: &SmallSet<Name>,
-        range: TextRange,
-        suppression: SuppressedException,
-    ) {
-        let plain_chain = |mut idx, value| {
-            for _ in 0..MAX_FLOW_NARROW_DEPTH {
-                if idx == value {
-                    return true;
-                }
-                match self.idx_to_binding(idx) {
-                    Some(Binding::Narrow(prior, op, _)) if op.is_plain_root() => idx = *prior,
-                    _ => return false,
-                }
-            }
-            idx == value
-        };
-        let scope = self.scopes.current();
-        // A name the body did not write has the same entry before and after it.
-        let candidates: Vec<_> = scope
-            .flow
-            .entries_at(entry.mark)
-            .into_iter()
-            .filter_map(|(id, before)| {
-                let name = scope.flow.name(id);
-                if excluded.contains(name)
-                    || !matches!(
-                        scope.stat.0.get(name).map(|info| &info.style),
-                        Some(StaticStyle::SingleDef(_))
-                    )
-                {
-                    return None;
-                }
-                let (before, stamp) = before?;
-                let before = scope.seen_at(entry.mark, id, before, stamp);
-                let after = scope.flow_info_of(id)?;
-                let (before_value, after_value) = (before.value()?, after.value()?);
-                // A loop-head value is a phi, not a parameter or an assignment.
-                let (
-                    FlowIdx::Key(before_idx),
-                    FlowIdx::Key(after_idx),
-                    FlowIdx::Key(before_value_idx),
-                ) = (before.idx(), after.idx(), before_value.idx)
-                else {
-                    return None;
-                };
-                if before_value.idx != after_value.idx
-                    || before_value.style != after_value.style
-                    || before.initialized() != InitializationStatus::Initialized
-                    || after.initialized() != InitializationStatus::Initialized
-                    || !matches!(
-                        self.idx_to_binding(before_value_idx),
-                        Some(Binding::FunctionParameter(_) | Binding::NameAssign(_))
-                    )
-                    || before_idx == after_idx
-                    || !plain_chain(before_idx, before_value_idx)
-                    || !plain_chain(after_idx, before_value_idx)
-                {
-                    return None;
-                }
-                Some((name.clone(), before_idx, after_idx, before_value_idx))
-            })
-            .collect();
-        if candidates.is_empty() {
-            return;
-        }
-        let suppresses = self.insert_binding(
-            Key::SuppressionNarrow(range),
-            Binding::SuppressedException(Box::new(suppression)),
-        );
-        // The join's label: the path after the body always reaches it, and the path from the
-        // `with` statement's entry does when the context manager may suppress an exception.
-        let label = Some(self.new_label(Box::new([None, Some(suppresses)])));
-        for (name, before, after, value) in candidates {
-            // Only this boundary creates ordinary name Phi keys at the with-statement range.
-            // Nested if/try/loop merges use their own distinct statement ranges.
-            let merged = self.merge_idxs(
-                &name,
-                [FlowIdx::Key(before), FlowIdx::Key(after)]
-                    .into_iter()
-                    .collect(),
-                PhiKey {
-                    range,
-                    promised: None,
-                    loop_head: None,
-                },
-                None,
-                JoinStyle::NarrowOf(FlowIdx::Key(value)),
-                &SmallSet::new(),
-                vec![(FlowIdx::Key(after), None), (FlowIdx::Key(before), Some(1))],
-                label,
-            );
-            let merged = self.flow_idx_key(&name, merged);
-            self.narrow_in_current_flow(Hashed::new(&name), merged);
-        }
+        self.merge_flow(base, paths, range, MergeStyle::Exclusive, None, after);
+        Some(exits)
     }
 
     /// If a back edge changes only fields, each field is determined by its last store. Follow
@@ -8774,7 +8700,8 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Merge paths into the current flow, which is the flow at their mark: `base` holds the facts
-    /// there, and each path is what it changed since.
+    /// there, and each path is what it changed since. `termination` is the termination key of the
+    /// merged flow, if the caller has one for it rather than the join of the paths' keys.
     fn merge_flow(
         &mut self,
         base: PathFacts,
@@ -8782,6 +8709,7 @@ impl<'a> BindingsBuilder<'a> {
         range: TextRange,
         merge_style: MergeStyle,
         closing: Option<&Loop>,
+        termination: Option<Idx<Key>>,
     ) {
         // Short circuit when there is only one flow. Note that we can never short
         // circuit for loops, because (a) we need to merge with the base flow, and
@@ -8900,7 +8828,9 @@ impl<'a> BindingsBuilder<'a> {
         // merged flow is itself only conditionally live, so it carries a termination key of
         // its own for an enclosing merge to check. A loop always keeps the pre-loop path
         // live, so its merge never terminates this way.
-        let last_stmt_expr = if has_terminated || merge_style.is_loop() {
+        let last_stmt_expr = if termination.is_some() {
+            termination
+        } else if has_terminated || merge_style.is_loop() {
             None
         } else {
             all_termination_keys
@@ -9858,6 +9788,7 @@ impl<'a> BindingsBuilder<'a> {
             range,
             merge_style,
             Some(&finished),
+            None,
         );
         self.merge_back_edges(finished.head, back_edges, range);
         // The raise points in the loop and the flows that left it for a `finally` body outside it
@@ -9976,7 +9907,7 @@ impl<'a> BindingsBuilder<'a> {
                 MergeStyle::Inclusive
             };
             let base = mem::take(&mut finished.base);
-            self.merge_flow(base, paths, other_range, style, Some(&finished));
+            self.merge_flow(base, paths, other_range, style, Some(&finished), None);
         }
         // No flow holds the loop's head any more, so nothing looks up its phis.
         self.scopes.loop_heads[finished.head.0 as usize].phis = None;
@@ -10221,7 +10152,14 @@ impl<'a> BindingsBuilder<'a> {
                 .into_iter()
                 .map(|delta| MergePath::new(delta, Unwritten::AtMark))
                 .collect();
-            self.merge_flow(fork.base, branches, fork.range, MergeStyle::Inclusive, None);
+            self.merge_flow(
+                fork.base,
+                branches,
+                fork.range,
+                MergeStyle::Inclusive,
+                None,
+                None,
+            );
         } else {
             let flow = &mut self.scopes.current_mut().flow;
             if fork.clauses {
@@ -10234,7 +10172,14 @@ impl<'a> BindingsBuilder<'a> {
                 .into_iter()
                 .map(|delta| MergePath::new(delta, Unwritten::AtMark))
                 .collect();
-            self.merge_flow(fork.base, branches, fork.range, MergeStyle::Exclusive, None);
+            self.merge_flow(
+                fork.base,
+                branches,
+                fork.range,
+                MergeStyle::Exclusive,
+                None,
+                None,
+            );
         }
     }
 
@@ -10279,7 +10224,7 @@ impl<'a> BindingsBuilder<'a> {
             scope.flow_info_of(id).and_then(|info| info.value.clone())
         });
         let paths = vec![paths.into_merge_path()];
-        self.merge_flow(base, paths, range, MergeStyle::Exclusive, None);
+        self.merge_flow(base, paths, range, MergeStyle::Exclusive, None, None);
         let scope = self.scopes.current_mut();
         let mark = scope
             .forks
@@ -10366,7 +10311,7 @@ impl<'a> BindingsBuilder<'a> {
             paths.push(raises);
         }
         paths.push(MergePath::new(normal.clone(), Unwritten::AtMark));
-        self.merge_flow(base, paths, range, MergeStyle::Inclusive, None);
+        self.merge_flow(base, paths, range, MergeStyle::Inclusive, None, None);
         let entries = self.scopes.current().flow.snapshot_since(mark);
         self.record_raise_join_starts(&entries, mark, range);
         let flow = &mut self.scopes.current_mut().flow;
@@ -11049,6 +10994,7 @@ impl<'a> BindingsBuilder<'a> {
             paths,
             range,
             MergeStyle::Exclusive,
+            None,
             None,
         );
     }

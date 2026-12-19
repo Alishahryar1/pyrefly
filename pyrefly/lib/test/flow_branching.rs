@@ -1751,7 +1751,6 @@ def after_class(x: int | None, y: int | None):
 );
 
 testcase!(
-    bug = "Suppressed exception paths can lose writes to ordinary and relation-derived narrows.",
     test_none_relations_shared_exception_flow_limit,
     r#"
 from contextlib import suppress
@@ -1785,8 +1784,8 @@ def ordinary_with(y: int | None, flag: bool):
         if flag:
             y = None
             raise ValueError()
-    assert_type(y, int)
-    return y + 1
+    assert_type(y, int | None)
+    return y + 1  # E: `+` is not supported between `None` and `Literal[1]`
 
 def related_with(x: int | None, y: int | None, flag: bool):
     if x is None and y is None:
@@ -1796,8 +1795,8 @@ def related_with(x: int | None, y: int | None, flag: bool):
         if flag:
             y = None
             raise ValueError()
-    assert_type(y, int)
-    return y + 1
+    assert_type(y, int | None)
+    return y + 1  # E: `+` is not supported between `None` and `Literal[1]`
 "#,
 );
 

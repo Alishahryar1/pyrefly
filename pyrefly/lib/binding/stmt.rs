@@ -99,12 +99,10 @@ use crate::binding::binding::KeyTParamVariance;
 use crate::binding::binding::KeyTypeAlias;
 use crate::binding::binding::LegacyTypeParamsSignature;
 use crate::binding::binding::LinkedKey;
-use crate::binding::binding::ManagerExits;
 use crate::binding::binding::ModuleDiagnostic;
 use crate::binding::binding::NNModuleRegistrationKind;
 use crate::binding::binding::NarrowUseLocation;
 use crate::binding::binding::RaisedException;
-use crate::binding::binding::SuppressedException;
 use crate::binding::binding::TParamRestrictionSyntax;
 use crate::binding::binding::TypeAliasBinding;
 use crate::binding::binding::TypeAliasParams;
@@ -123,7 +121,6 @@ use crate::binding::raises::Op;
 use crate::binding::raises::Raise;
 use crate::binding::raises::condition_raises;
 use crate::binding::raises::iteration_cannot_raise;
-use crate::binding::raises::pattern_may_raise;
 use crate::binding::raises::raise_flags;
 use crate::binding::scope::FinallyWrites;
 use crate::binding::scope::FlowStyle;
@@ -310,28 +307,6 @@ fn special_type_var_kind(special: SpecialExport) -> Option<QuantifiedKind> {
 fn is_directory_import(module_name: ModuleName) -> bool {
     let s = module_name.as_str();
     s.ends_with(".__files__") || s.ends_with(".__recursefiles__")
-}
-
-/// Whether evaluating this expression could raise.
-///
-/// Reading a name or a literal cannot, while a call, attribute access, or subscript can. This is
-/// an approximation in both directions, because settling it needs types that binding does not
-/// have: an unbound name raises `NameError`, and testing the truthiness of any value invokes
-/// `__bool__`. Both of those are answered `false` here, so the approximation is not free — it can
-/// leave a suppressible exception unrecorded, and so report live code as unreachable. It is
-/// nonetheless the answer the surrounding tests pin, because recording every name read would make
-/// a plain `if flag: return` suppressible and cost the narrowing that callers depend on.
-fn expr_may_raise(x: &Expr) -> bool {
-    !matches!(
-        x,
-        Expr::Name(_)
-            | Expr::NumberLiteral(_)
-            | Expr::StringLiteral(_)
-            | Expr::BytesLiteral(_)
-            | Expr::BooleanLiteral(_)
-            | Expr::NoneLiteral(_)
-            | Expr::EllipsisLiteral(_)
-    )
 }
 
 /// The names each loop mentions anywhere in its code (its body and `else`, and for a `while`
@@ -747,34 +722,6 @@ impl<'a> Visitor<'a> for LoopMentions {
             self.bind(&name.id);
         }
         walk_pattern(self, pattern);
-    }
-}
-
-/// Attribute/subscript write targets exclude a root even on a discarded body path.
-/// An unidentified write root conservatively prevents narrow repair in this with.
-#[derive(Default)]
-struct WithFacetRoots {
-    names: SmallSet<Name>,
-    unknown: bool,
-}
-
-impl<'a> Visitor<'a> for WithFacetRoots {
-    fn visit_expr(&mut self, expr: &'a Expr) {
-        let is_write = match expr {
-            Expr::Attribute(attr) => matches!(attr.ctx, ExprContext::Store | ExprContext::Del),
-            Expr::Subscript(subscript) => {
-                matches!(subscript.ctx, ExprContext::Store | ExprContext::Del)
-            }
-            _ => false,
-        };
-        if is_write {
-            if let Some((root, _)) = identifier_and_chain_prefix_for_expr(expr) {
-                self.names.insert(root.id);
-            } else {
-                self.unknown = true;
-            }
-        }
-        walk_expr(self, expr);
     }
 }
 
@@ -1717,42 +1664,7 @@ impl<'a> BindingsBuilder<'a> {
     /// Evaluate the statements and update the bindings.
     /// Every statement should end up in the bindings, perhaps with a location that is never used.
     pub(crate) fn stmt(&mut self, x: Stmt, parent: &NestingContext) {
-        // A statement header is evaluated before any branch can jump, so it may raise even when
-        // every branch terminates the flow and the postlude below is therefore ignored. A bare
-        // `return`/`break`/`continue` evaluates nothing, which is what keeps it unsuppressible.
-        let header_may_raise = match &x {
-            Stmt::Return(x) => x.value.is_some(),
-            // An `elif` test lives in `elif_else_clauses` rather than in `test`, and each one is
-            // evaluated before its own branch runs.
-            Stmt::If(x) => {
-                expr_may_raise(&x.test)
-                    || x.elif_else_clauses
-                        .iter()
-                        .any(|clause| clause.test.as_ref().is_some_and(expr_may_raise))
-            }
-            Stmt::Match(x) => {
-                expr_may_raise(&x.subject)
-                    || x.cases.iter().any(|case| {
-                        pattern_may_raise(&case.pattern)
-                            || case.guard.as_deref().is_some_and(expr_may_raise)
-                    })
-            }
-            _ => false,
-        };
-        if header_may_raise {
-            self.scopes.record_may_raise_in_with();
-        }
-        let may_raise_if_completed = !matches!(
-            &x,
-            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Pass(_) | Stmt::Return(_)
-        );
         self.stmt_impl(x, parent);
-        // Recorded here rather than at the end of `stmt_impl`, which returns early on a
-        // dozen paths. `record_may_raise_in_with` ignores a flow that has already
-        // terminated, so a statement that was dead to begin with is not counted.
-        if may_raise_if_completed {
-            self.scopes.record_may_raise_in_with();
-        }
     }
 
     fn stmt_impl(&mut self, x: Stmt, parent: &NestingContext) {
@@ -2744,16 +2656,7 @@ impl<'a> BindingsBuilder<'a> {
                 // visiting the body: a terminator in the body marks the flow dead, and
                 // we must not resurrect a flow that was already dead beforehand.
                 let reachable = !self.scopes.is_definitely_unreachable();
-                let mut facet_roots = WithFacetRoots::default();
-                facet_roots.visit_body(&x.body);
-                for item in &x.items {
-                    facet_roots.visit_expr(&item.context_expr);
-                    if let Some(target) = &item.optional_vars {
-                        facet_roots.visit_expr(target);
-                    }
-                }
                 let mut entry = None;
-                let mut narrow_entry = None;
                 let mut context_ranges = Vec::with_capacity(x.items.len());
                 let mut item_ranges = Vec::with_capacity(x.items.len());
                 let in_class_body = self.scopes.in_class_body();
@@ -2798,25 +2701,22 @@ impl<'a> BindingsBuilder<'a> {
                             ),
                         );
                     }
-                    if narrow_entry.is_none() {
-                        // This manager cannot suppress its own failed entry; its as target
-                        // exists on every continuation that this with can resume.
-                        narrow_entry = Some(self.scopes.checkpoint());
-                    }
                     item_ranges.push(item_range);
                 }
                 let entry = entry.expect("a `with` statement has a context manager");
                 let managers = context_ranges.len();
-                // Evaluating and entering these managers happens inside the extent of any
-                // enclosing `with`, so an exception here is suppressible by those — which is
-                // what makes the code after `with A(): with B(): return` reachable. Recorded
-                // before pushing this statement's own frame, which cannot suppress its own
-                // entry.
-                self.scopes.record_may_raise_in_with();
                 self.scopes.enter_with(managers);
                 self.stmts(x.body, parent);
-                let body_may_raise = self.scopes.exit_with();
+                self.scopes.exit_with();
                 let raises = self.scopes.exit_with_raise_regions(managers);
+                // `is_definitely_unreachable` is set by a definite exit only, not by one taken
+                // under a static test, such as a `sys.version_info` guard, which stays
+                // reportable as live by design.
+                let definitely_terminated = self.scopes.is_definitely_unreachable();
+                // Where the later managers or the body raise, the code after the statement runs
+                // if a manager suppresses the exception, which depends on the type of
+                // `__exit__`: the join leaves that to solving. A `return`, `break` or `continue`
+                // raises no exception, so no manager cancels it.
                 // The `k`-th region's points are those of assigning the `k`-th manager's target, of
                 // evaluating, entering and exiting the next manager, and, for the last, of the
                 // body: the managers up to the `k`-th may suppress them.
@@ -2832,89 +2732,24 @@ impl<'a> BindingsBuilder<'a> {
                         (raises, key_range)
                     })
                     .collect();
-                if body_may_raise || context_ranges.len() > 1 {
+                if reachable
+                    && let Some(exits) = self.join_suppressed_raises(
+                        &entry,
+                        raises,
+                        &context_ranges,
+                        kind,
+                        with_range,
+                    )
+                {
                     // Suppression can bypass guards after an earlier write or exception.
                     self.scopes.clear_relational_facts();
-                }
-                // An exception raised in the body may be suppressed by the context
-                // manager, in which case control flow resumes after the `with`. That
-                // depends on the type of `__exit__`, so defer the decision to solving.
-                // A `return`/`break`/`continue` itself cannot be suppressed, but an
-                // earlier exception may prevent the jump from executing.
-                let terminated = self.scopes.has_terminated();
-                // `has_terminated` also covers an exit taken under a static test, such as a
-                // `sys.version_info` guard, which stays reportable-as-live by design. Only a
-                // definite exit can make the code after this `with` dead, so the diagnostic
-                // below uses the stronger flag. Read it before `resume_after_with` clears it.
-                let definitely_terminated = self.scopes.is_definitely_unreachable();
-                // A body that did not terminate syntactically may still end in a `Never`
-                // expression, e.g. a `NoReturn` call, which raises or diverges.
-                let body = if terminated {
-                    None
-                } else {
-                    self.scopes.last_stmt_expr()
-                };
-                // `with A(), B():` enters B inside A's dynamic extent, so an exception from
-                // evaluating or entering any manager after the first can be suppressed by an
-                // earlier one, leaving the body — and its jump — unexecuted.
-                let entering_may_raise = context_ranges.len() > 1;
-                let suppressible = if terminated {
-                    self.scopes.terminated_by_raise() || body_may_raise || entering_may_raise
-                } else {
-                    body.is_some()
-                };
-                // Where the body raises, the code after the statement runs if a manager suppresses
-                // the exception, which depends on the type of `__exit__`: a body whose end is live
-                // joins those states, and leaves that to solving. A class body joins only their
-                // narrows (see `join_suppressed_raises`).
-                let joined = reachable && !terminated && body.is_none();
-                // The managers' exits, which the gates below share, built where one needs them.
-                let mut exits: Option<ManagerExits> = None;
-                if let Some(narrow_entry) = narrow_entry {
-                    if reachable
-                        && !joined
-                        && (self.scopes.terminated_by_raise()
-                            || body_may_raise
-                            || entering_may_raise)
-                        && !facet_roots.unknown
-                    {
-                        let exits = exits.get_or_insert_with(|| {
-                            ManagerExits::new(self.context_exits(&context_ranges, kind))
-                        });
-                        self.merge_with_narrows(
-                            &narrow_entry,
-                            &facet_roots.names,
-                            with_range,
-                            SuppressedException {
-                                exits: exits.clone(),
-                                body: None,
-                            },
-                        );
-                    }
-                    self.scopes.release(narrow_entry);
-                }
-                if joined {
-                    self.join_suppressed_raises(&entry, raises, &context_ranges, kind, with_range);
-                }
-                self.scopes.release(entry);
-                if reachable && suppressible {
-                    let exits = exits.unwrap_or_else(|| {
-                        ManagerExits::new(self.context_exits(&context_ranges, kind))
-                    });
-                    let key = self.insert_binding(
-                        Key::SuppressedException(with_range),
-                        Binding::SuppressedException(Box::new(SuppressedException {
-                            exits: exits.clone(),
-                            body,
-                        })),
-                    );
-                    self.scopes.resume_after_with(key);
                     if definitely_terminated {
                         // The flow is now live again, but only conditionally. Let `stmts()`
                         // ask the solver whether the code that follows can really run.
                         self.pending_gate = Some(GateCondition::ManagerSuppresses { exits });
                     }
                 }
+                self.scopes.release(entry);
             }
             Stmt::Match(x) => {
                 self.stmt_match(x, parent);
@@ -3651,69 +3486,5 @@ impl<'a> BindingsBuilder<'a> {
                 self.bind_definition(&asname, val, FlowStyle::Import(m, x.name.id));
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use ruff_python_ast::PySourceType;
-
-    use super::*;
-
-    #[test]
-    fn with_facet_roots_track_targets_not_reads() {
-        let (ast, errors, _) = Ast::parse(
-            "print(obj.value, factory().value, table[0], [1][0])\ndef read():\n    print(factory().value)\n",
-            PySourceType::Python,
-        );
-        assert!(errors.is_empty());
-        let mut roots = WithFacetRoots::default();
-        roots.visit_body(&ast.body);
-        assert!(roots.names.is_empty());
-        assert!(
-            !roots.unknown,
-            "unknown load roots do not block narrow repair"
-        );
-
-        for source in [
-            "obj.value = 1",
-            "obj.value: int = 1",
-            "obj.value += 1",
-            "del obj.value",
-            "for obj.value in [1]:\n    pass",
-            "with manager() as obj.value:\n    pass",
-            "(obj.value, local) = (1, 2)",
-            "[1 for obj.value in [1]]",
-            "def write():\n    obj.value = 1",
-        ] {
-            let (ast, errors, _) = Ast::parse(source, PySourceType::Python);
-            assert!(errors.is_empty(), "{source}");
-            let mut roots = WithFacetRoots::default();
-            roots.visit_body(&ast.body);
-            assert_eq!(roots.names.len(), 1, "{source}");
-            assert!(roots.names.contains(&Name::new_static("obj")), "{source}");
-            assert!(!roots.unknown, "{source}");
-        }
-        for source in [
-            "table[0] = 1",
-            "table[0] += 1",
-            "del table[0]",
-            "with manager() as table[0]:\n    pass",
-        ] {
-            let (ast, errors, _) = Ast::parse(source, PySourceType::Python);
-            assert!(errors.is_empty(), "{source}");
-            let mut roots = WithFacetRoots::default();
-            roots.visit_body(&ast.body);
-            assert!(roots.names.contains(&Name::new_static("table")), "{source}");
-            assert!(!roots.unknown, "{source}");
-        }
-        let (ast, errors, _) = Ast::parse("factory().value = 1", PySourceType::Python);
-        assert!(errors.is_empty());
-        let mut roots = WithFacetRoots::default();
-        roots.visit_body(&ast.body);
-        assert!(
-            roots.unknown,
-            "unknown write roots conservatively block narrow repair"
-        );
     }
 }

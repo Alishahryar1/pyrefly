@@ -859,6 +859,59 @@ def f(x: int | None) -> None:
     }
 }
 
+/// `depth` nested `with` statements, each of whose bodies assigns a new literal to one name and calls
+/// `g`, and the innermost of which ends in a `return`, so that each statement's body may end dead.
+/// The erroring cases call `g` wrongly at the innermost, middle or outermost statement.
+fn nested_with_dead_end(c: &mut Criterion) {
+    for suppress in [true, false] {
+        for depth in [25, 100] {
+            for (case, bad_call) in [
+                ("ok", None),
+                ("error_inner", Some(depth - 1)),
+                ("error_middle", Some(depth / 2)),
+                ("error_outer", Some(0)),
+            ] {
+                let body = joined(depth, "\n", |i| {
+                    let indent = "    ".repeat(i + 2);
+                    let call = if bad_call == Some(i) { "g(1)" } else { "g()" };
+                    format!(
+                        "{}with c:\n{indent}x = {}\n{indent}{call}",
+                        "    ".repeat(i + 1),
+                        i + 1
+                    )
+                });
+                let exit = if suppress { "bool" } else { "None" };
+                let source = format!(
+                    r#"class C:
+    def __enter__(self) -> None: ...
+    def __exit__(self, *args: object) -> {exit}: ...
+
+def g() -> None: ...
+
+def f(c: C) -> None:
+    x = 0
+{body}
+{}return
+    print(x)
+"#,
+                    "    ".repeat(depth + 1)
+                );
+                let manager = if suppress {
+                    "suppressing"
+                } else {
+                    "not_suppressing"
+                };
+                measure(
+                    c,
+                    &format!("nested_with_dead_end/{manager}_{case}_{depth}"),
+                    source,
+                    usize::from(bad_call.is_some()),
+                );
+            }
+        }
+    }
+}
+
 /// A class body whose `with` statement, under a manager that may suppress, writes `fields` fields,
 /// each before a call that may raise, so that the join of the states where its body raises keeps
 /// the end's value of every field at every call. The erroring cases call `g` wrongly at the first,
@@ -2484,6 +2537,7 @@ criterion_group!(
     guarded_initialization,
     stored_condition_chain,
     class_fields_in_with,
+    nested_with_dead_end,
     nested_loops,
     try_join,
     repeated_overwrites,

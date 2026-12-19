@@ -200,45 +200,6 @@ impl JoinBranchNarrow {
     }
 }
 
-impl NarrowOp {
-    /// Narrows of the name itself, without facet subjects or mutation operations.
-    pub(crate) fn is_plain_root(&self) -> bool {
-        match self {
-            Self::Atomic(None, op) => matches!(
-                op,
-                AtomicNarrowOp::Is(_)
-                    | AtomicNarrowOp::IsNot(_)
-                    | AtomicNarrowOp::Eq(_)
-                    | AtomicNarrowOp::NotEq(_)
-                    | AtomicNarrowOp::Gt(_)
-                    | AtomicNarrowOp::Gte(_)
-                    | AtomicNarrowOp::Lt(_)
-                    | AtomicNarrowOp::Lte(_)
-                    | AtomicNarrowOp::NotGt(_)
-                    | AtomicNarrowOp::NotGte(_)
-                    | AtomicNarrowOp::NotLt(_)
-                    | AtomicNarrowOp::NotLte(_)
-                    | AtomicNarrowOp::IsInstance(_, _)
-                    | AtomicNarrowOp::IsNotInstance(_, _)
-                    | AtomicNarrowOp::IsSubclass(_)
-                    | AtomicNarrowOp::IsNotSubclass(_)
-                    | AtomicNarrowOp::TypeEq(_)
-                    | AtomicNarrowOp::TypeNotEq(_)
-                    | AtomicNarrowOp::Call(_, _)
-                    | AtomicNarrowOp::NotCall(_, _)
-                    | AtomicNarrowOp::IsTruthy
-                    | AtomicNarrowOp::IsFalsy
-                    | AtomicNarrowOp::MatchSubjectElement(_, _)
-                    | AtomicNarrowOp::WalrusValue(_)
-                    | AtomicNarrowOp::GuardedValue { .. }
-                    | AtomicNarrowOp::Placeholder
-            ),
-            Self::And(ops) | Self::Or(ops) => ops.iter().all(Self::is_plain_root),
-            _ => false,
-        }
-    }
-}
-
 impl DisplayWith<Module> for AtomicNarrowOp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Module) -> fmt::Result {
         match self {
