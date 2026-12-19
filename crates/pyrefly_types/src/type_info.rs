@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Display;
 use std::slice;
@@ -1007,8 +1008,8 @@ impl NarrowedFacets {
         };
         // The join of `facet`. If a branch lacks it and the base cannot stand in for it, the join
         // drops it. In a join of narrows, a facet that every branch has as the base has it is the
-        // base's: no branch changed it, so it is not joined.
-        let join_facet = |facet: &FacetKind| {
+        // base's, borrowed: no branch changed it, so it is not joined.
+        let join_facet = |facet: &FacetKind| -> Option<Cow<NarrowedFacet>> {
             let stand_in_facet = stand_in.and_then(|(base, written)| {
                 if written.writes(facet) {
                     None
@@ -1018,16 +1019,16 @@ impl NarrowedFacets {
             });
             let facet_branches = branches
                 .iter()
-                .map(|facets| facets.get(facet).or(stand_in_facet).cloned())
+                .map(|facets| facets.get(facet).or(stand_in_facet))
                 .collect::<Option<Vec<_>>>()?;
             let base_facet = match &join_style {
                 JoinStyle::NarrowOf(base) => base.narrowed.as_ref().and_then(|f| f.get(facet)),
                 _ => None,
             };
             if let Some(base_facet) = base_facet
-                && facet_branches.iter().all(|branch| branch == base_facet)
+                && facet_branches.iter().all(|branch| *branch == base_facet)
             {
-                return Some(base_facet.clone());
+                return Some(Cow::Borrowed(base_facet));
             }
             let facet_style = join_style.map(|base| FacetBase {
                 narrowed: base.narrowed.as_ref().and_then(|f| f.get(facet)).cloned(),
@@ -1038,7 +1039,7 @@ impl NarrowedFacets {
                 None => (facet_style, None),
             };
             NarrowedFacet::join(
-                facet_branches,
+                facet_branches.into_iter().cloned().collect(),
                 union_types,
                 is_subset_eq,
                 env,
@@ -1046,6 +1047,7 @@ impl NarrowedFacets {
                 written,
                 Vec1::from_vec_push(prefix.to_vec(), facet.clone()),
             )
+            .map(Cow::Owned)
         };
         // When every branch starts from the base's facets, the facets that no branch changed are the
         // base's in every branch, so only the changed ones need joining.
@@ -1058,8 +1060,12 @@ impl NarrowedFacets {
         {
             let mut result = base.clone();
             for facet in changed {
-                let joined = join_facet(&facet);
-                result.update(&facet, |_| joined);
+                // The result already has the base's facet, so writing it again would only copy it
+                // into the result's top layer.
+                match join_facet(&facet) {
+                    Some(Cow::Borrowed(_)) => {}
+                    joined => result.update(&facet, |_| joined.map(Cow::into_owned)),
+                }
             }
             return if result.is_empty() {
                 None
@@ -1076,7 +1082,7 @@ impl NarrowedFacets {
                     .map(|(facet, _)| facet)
                     .filter(|facet| first.get(facet).is_none())
             }))
-            .filter_map(|facet| Some((facet.clone(), join_facet(facet)?)))
+            .filter_map(|facet| Some((facet.clone(), join_facet(facet)?.into_owned())))
             .collect();
         if facets.is_empty() {
             None
@@ -1579,6 +1585,8 @@ fn dedup_compatible_type_vars(mut types: Vec<Type>, env: &dyn TypeEnv) -> Vec<Ty
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use pyrefly_util::display::DisplayWithCtx;
     use pyrefly_util::visit::Visit;
     use ruff_python_ast::name::Name;
@@ -1979,6 +1987,79 @@ mod tests {
         assert!(
             shared.contains("_.x3: Baz | Bar, _.x4: Bar, _.x5: Bar,"),
             "{shared}"
+        );
+    }
+
+    /// A join whose branches share the base's layers writes only the facets that it changes, at
+    /// every level: a facet that one branch narrows again to the type the base has, and the other
+    /// branch leaves alone, stays in the base's layers.
+    #[test]
+    fn test_type_info_join_writes_only_changed_facets() {
+        let env = TestTypeEnv::new();
+        let mut base = many_narrows(&env);
+        for i in 0..40 {
+            base.add_narrow(&nested_attribute(i), fake_class_type(&env, "Bar"));
+        }
+        base.seal();
+        let branch = |i: usize, class_name: &str| {
+            let mut branch = base.clone();
+            branch.add_narrow(&attribute(i), fake_class_type(&env, class_name));
+            branch.add_narrow(&nested_attribute(i), fake_class_type(&env, class_name));
+            branch.seal();
+            branch
+        };
+        // The second branch writes the attributes `x5`, so that their join is a union.
+        let mut written = WrittenFacets::default();
+        written.add(&attribute(5));
+        written.add(&nested_attribute(5));
+        let joined = TypeInfo::join(
+            vec![branch(3, "Bar"), branch(5, "Baz")],
+            &|ts| Type::union(ts),
+            &|_, _| false,
+            &env,
+            JoinStyle::NarrowOf(JoinBase {
+                info: &base,
+                facet_ty: &|_, _| fake_class_type(&env, "Unnarrowed"),
+            }),
+            Some(&written),
+        );
+        let shown = joined.display_with(&env).to_string();
+        assert!(
+            shown.contains("_.x3: Bar, _.x4: Bar, _.x5: Bar | Baz,"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("_.foo.x3: Bar, _.foo.x4: Bar, _.foo.x5: Bar | Baz,"),
+            "{shown}"
+        );
+        let foo = FacetKind::Attribute(Name::new_static("foo"));
+        let base_facets = base.facets.as_ref().unwrap();
+        let top = &joined.facets.as_ref().unwrap().0;
+        assert!(Arc::ptr_eq(&top.below.as_ref().unwrap().0, &base_facets.0));
+        assert_eq!(
+            top.own.keys().collect::<Vec<_>>(),
+            vec![&foo, attribute(5).first()]
+        );
+        let (
+            Some(NarrowedFacet::WithoutRoot { facets, .. }),
+            Some(NarrowedFacet::WithoutRoot {
+                facets: base_nested,
+                ..
+            }),
+        ) = (
+            joined.facets.as_ref().unwrap().get(&foo),
+            base_facets.get(&foo),
+        )
+        else {
+            unreachable!("`foo` has only narrowed attributes");
+        };
+        assert!(Arc::ptr_eq(
+            &facets.0.below.as_ref().unwrap().0,
+            &base_nested.0
+        ));
+        assert_eq!(
+            facets.0.own.keys().collect::<Vec<_>>(),
+            vec![nested_attribute(5).last()]
         );
     }
 
