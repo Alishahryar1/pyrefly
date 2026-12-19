@@ -2064,6 +2064,59 @@ fn use_def_shapes() -> Vec<(String, String)> {
     shapes
 }
 
+/// Finding the definition that go-to-definition takes for every name read of a module, as
+/// references and the reports do, with one walk for all of the module's reads or a new walk for
+/// each, on chains that each read may walk back through, at three sizes. The module is bound once,
+/// before the measurement, without solving it, and the throughput is in reads.
+fn definition_lookup(c: &mut Criterion) {
+    let mut group = c.benchmark_group("definition_lookup");
+    group.sample_size(10);
+    let narrows = "    if x is not None:\n        pass\n    print(x)\n";
+    for n in [1000, 5000, 10000] {
+        let shapes = [
+            ("narrows", format!("    x = g()\n{}", narrows.repeat(n))),
+            (
+                "attribute_writes",
+                format!(
+                    "    x = C()\n{}",
+                    (0..n)
+                        .map(|i| format!("    x.a = {i}\n    print(x)\n"))
+                        .collect::<String>()
+                ),
+            ),
+            // Erroring code on the same chains: a name found nowhere, a name read after its
+            // `del`, and deletions of an attribute between the narrows.
+            ("unbound_narrows", narrows.repeat(n)),
+            (
+                "deleted_narrows",
+                format!("    x = g()\n    del x\n{}", narrows.repeat(n)),
+            ),
+            (
+                "attribute_deletes_between_narrows",
+                format!(
+                    "    x = C()\n{}",
+                    "    if x is not None:\n        pass\n    del x.a\n    print(x)\n".repeat(n)
+                ),
+            ),
+        ];
+        for (name, body) in shapes {
+            let walk = UseDefBench::new(&use_def_module(&body));
+            group.throughput(Throughput::Elements(walk.reads() as u64));
+            group.bench_function(format!("{name}_{n}_one_walk"), |b| {
+                b.iter(|| black_box(walk.find_every_definition(true)))
+            });
+            // A walk for each read takes time quadratic in the length of a chain, seconds for
+            // each iteration at 10,000 reads.
+            if n < 10000 {
+                group.bench_function(format!("{name}_{n}_a_walk_each"), |b| {
+                    b.iter(|| black_box(walk.find_every_definition(false)))
+                });
+            }
+        }
+    }
+    group.finish();
+}
+
 /// Walking every name read of a module to the definitions that reach it, over generated modules
 /// that each stress one shape of the bindings. The module is bound once, before the measurement,
 /// without solving it, and the throughput is in reads.
@@ -2119,5 +2172,6 @@ criterion_group!(
     suggestion_discarded_errors,
     flow_merges,
     use_def_walk,
+    definition_lookup,
 );
 criterion_main!(benches);

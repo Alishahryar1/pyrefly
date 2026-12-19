@@ -69,6 +69,7 @@ use starlark_map::small_set::SmallSet;
 use tracing::error;
 
 use crate::binding::binding::KeyClass;
+use crate::binding::use_def::UseDefWalk;
 use crate::lsp::wasm::hover::HoverOptions;
 use crate::lsp::wasm::hover::HoverResult;
 use crate::lsp::wasm::hover::get_hover_with_verbosity;
@@ -383,6 +384,11 @@ impl Indexer<'_> {
             .ok()?;
         let ast = self.transaction.get_ast(handle)?;
         let definitions = self.definitions(&module, handle.sys_info().dupe())?;
+        let answers = self.transaction.get_answers(handle);
+        // The lookups of the module's name uses share one walk over its bindings.
+        let mut walk = answers
+            .as_deref()
+            .map(|answers| answers.bindings().use_def());
         let mut classes = Vec::new();
         ast.body
             .iter()
@@ -442,7 +448,7 @@ impl Indexer<'_> {
         uses.retain(|x| !definitions.contains_key(&x.range));
         uses.sort_by_key(|x| x.range.start());
         for x in uses {
-            let symbol = match (self.reference(handle, &module, &x), &x.kind) {
+            let symbol = match (self.reference(&mut walk, handle, &module, &x), &x.kind) {
                 (Some((symbol, external)), _) => {
                     if let Some(definition) = external {
                         let position = use_position(&x);
@@ -516,7 +522,7 @@ impl Indexer<'_> {
             }
         }
         for class in classes {
-            for (range, implemented) in self.implementations(handle, &module, class) {
+            for (range, implemented) in self.implementations(&mut walk, handle, &module, class) {
                 let Some(symbol) = definitions.get(&range) else {
                     continue;
                 };
@@ -585,6 +591,7 @@ impl Indexer<'_> {
     /// implements nothing.
     fn implementations(
         &self,
+        walk: &mut Option<UseDefWalk<'_>>,
         handle: &Handle,
         module: &Module,
         class: &StmtClassDef,
@@ -612,7 +619,7 @@ impl Indexer<'_> {
         let class_bases: Vec<_> = bases
             .iter()
             .filter_map(|base| {
-                self.reference(handle, module, base)
+                self.reference(walk, handle, module, base)
                     .map(|(symbol, _)| symbol)
             })
             .collect();
@@ -641,16 +648,29 @@ impl Indexer<'_> {
     }
 
     /// The symbol a use refers to, and where it is defined if that is outside the project, or
-    /// `None` if it has no definition we can name.
-    fn reference(&self, handle: &Handle, module: &Module, x: &Use) -> Option<(String, External)> {
+    /// `None` if it has no definition we can name. A name use's definition is found by `walk`, a
+    /// walk over the bindings of `handle`, if it has bindings.
+    fn reference(
+        &self,
+        walk: &mut Option<UseDefWalk<'_>>,
+        handle: &Handle,
+        module: &Module,
+        x: &Use,
+    ) -> Option<(String, External)> {
         let preference = preference();
         let definition = match &x.kind {
             UseKind::Name => {
-                let definition = self
-                    .transaction
-                    .find_definition_for_name_use(handle, &x.identifier, preference)
-                    .ok()
-                    .flatten();
+                let definition = walk.as_mut().and_then(|walk| {
+                    self.transaction
+                        .find_definition_for_name_use_with_walk(
+                            walk,
+                            handle,
+                            &x.identifier,
+                            preference,
+                        )
+                        .ok()
+                        .flatten()
+                });
                 // Implicit module globals like `__name__` have no definition, so they are named
                 // as stdlib builtins.
                 if definition.is_none()

@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::env::current_dir;
@@ -68,6 +69,9 @@ use starlark_map::small_set::SmallSet;
 use thin_vec::ThinVec;
 use vec1::Vec1;
 
+use crate::alt::answers::Answers;
+use crate::binding::bindings::Bindings;
+use crate::binding::use_def::UseDefWalk;
 use crate::module::typeshed::typeshed;
 use crate::state::lsp::FindDefinitionItemWithDocstring;
 use crate::state::lsp::FindPreference;
@@ -504,6 +508,9 @@ struct GleanState<'a> {
     /// in the body of function `m.f`, `m.C` in the body of class `m.C`, or `m` at the top
     /// level of module `m`. Imports in the statement bind names in this scope.
     statement_scope: String,
+    /// A walk over the module's bindings, which the lookups of the definitions of its name uses
+    /// share, if the module has bindings.
+    walk: Option<RefCell<UseDefWalk<'a>>>,
 }
 
 struct AssignInfo<'a> {
@@ -539,6 +546,7 @@ impl GleanState<'_> {
         transaction: &'a Transaction<'a>,
         handle: &'a Handle,
         naming: &'a GleanNaming,
+        bindings: Option<&'a Bindings>,
     ) -> GleanState<'a> {
         let module_info = &transaction.get_module_info(handle).unwrap();
         let file = file_fact(module_info);
@@ -559,6 +567,7 @@ impl GleanState<'_> {
             locations_fqnames: HashMap::new(),
             import_names: HashMap::new(),
             statement_scope: module_info.name().to_string(),
+            walk: bindings.map(|bindings| RefCell::new(bindings.use_def())),
         }
     }
 
@@ -970,11 +979,23 @@ impl GleanState<'_> {
         identifier: Identifier,
         only_resolved_name: bool,
     ) -> Vec<DefinitionLocation> {
-        let definition = self
-            .transaction
-            .find_definition_for_name_use(self.handle, &identifier, find_preference_glean())
-            .unwrap_or(None);
+        let definition = self.definition_of_name_use(&identifier);
         self.resolve_name_use(&identifier, only_resolved_name, definition)
+    }
+
+    /// The definition of the name use `identifier`, by the module's walk.
+    fn definition_of_name_use(
+        &self,
+        identifier: &Identifier,
+    ) -> Option<FindDefinitionItemWithDocstring> {
+        self.transaction
+            .find_definition_for_name_use_with_walk(
+                &mut self.walk.as_ref()?.borrow_mut(),
+                self.handle,
+                identifier,
+                find_preference_glean(),
+            )
+            .unwrap_or(None)
     }
 
     fn find_definition_for_str_literal(
@@ -988,10 +1009,7 @@ impl GleanState<'_> {
         } else {
             let as_name = self.qualified_use_name(name);
             let identifier = Identifier::new(name, range);
-            let definition = self
-                .transaction
-                .find_definition_for_name_use(self.handle, &identifier, find_preference_glean())
-                .unwrap_or(None);
+            let definition = self.definition_of_name_use(&identifier);
             if definition.is_some() || self.names.contains(&as_name) {
                 self.resolve_name_use(&identifier, false, definition)
             } else {
@@ -2195,7 +2213,13 @@ pub(crate) fn glean(
     naming: &GleanNaming,
 ) -> Glean {
     let ast = &*transaction.get_ast(handle).unwrap();
-    let mut glean_state = GleanState::new(transaction, handle, naming);
+    let answers = transaction.get_answers(handle);
+    let mut glean_state = GleanState::new(
+        transaction,
+        handle,
+        naming,
+        answers.as_deref().map(Answers::bindings),
+    );
 
     glean_state.record_name("".to_owned());
     let file_language_fact = src::FileLanguage::new(glean_state.file_fact(), src::Language::Python);

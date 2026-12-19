@@ -6,6 +6,7 @@
  */
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::Not;
@@ -66,6 +67,7 @@ use vec1::Vec1;
 use crate::alt::call::CallTarget;
 use crate::alt::call::CallTargetLookup;
 use crate::binding::binding::KeyDecoratedFunction;
+use crate::binding::use_def::UseDefWalk;
 use crate::error::collector::ErrorCollector;
 use crate::error::style::ErrorStyle;
 use crate::report::pysa::ast_visitor::AstScopedVisitor;
@@ -1509,6 +1511,9 @@ struct CallGraphVisitor<'a> {
     debug_scopes: Vec<bool>,               // The value of the debug flag for each scope.
     error_collector: ErrorCollector,
     matching_graphql_decorators: Vec<Option<GraphQLDecoratorRef>>, // The matching graphql method decorator for each scope.
+    /// A walk over the module's bindings, which the lookups of the definitions of its name uses
+    /// share.
+    walk: RefCell<UseDefWalk<'a>>,
 }
 
 struct ReceiverClassResult {
@@ -1585,6 +1590,7 @@ impl<'a> CallGraphVisitor<'a> {
                 ErrorStyle::Never,
             ),
             matching_graphql_decorators: Vec::new(),
+            walk: RefCell::new(module_context.answers_context.bindings().use_def()),
         }
     }
 
@@ -2379,10 +2385,11 @@ impl<'a> CallGraphVisitor<'a> {
         // the behavior we want with Pysa. When we try to resolve callees using
         // type information, it gets complicated to ignore decorators.
         let identifier = Ast::expr_name_identifier(name.clone());
-        let go_to_definition = self
-            .module_context
-            .resolver
-            .find_definition_for_name_use(&identifier, pysa_find_preference());
+        let go_to_definition = self.module_context.resolver.find_definition_for_name_use(
+            &mut self.walk.borrow_mut(),
+            &identifier,
+            pysa_find_preference(),
+        );
 
         if let Some(go_to_definition) = go_to_definition.as_ref() {
             debug_println!(

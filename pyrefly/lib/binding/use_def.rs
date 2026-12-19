@@ -59,6 +59,7 @@ use crate::export::special::SpecialExport;
 use crate::module::parse::module_parse;
 use crate::solver::solver::Solver;
 use crate::solver::solver::SolverConfig;
+use crate::state::ide::key_to_intermediate_definition;
 use crate::state::loader::FindError;
 use crate::state::loader::FindingOrError;
 
@@ -633,6 +634,24 @@ impl UseDefBench {
             false,
             false,
         ))
+    }
+
+    /// Finds the definition that go-to-definition takes for every name read of the module, as
+    /// references and the reports do, with one walk for all of them or a new walk for each, and
+    /// returns how many have one.
+    pub fn find_every_definition(&self, one_walk: bool) -> usize {
+        let mut walk = self.0.use_def();
+        self.0
+            .reads()
+            .filter(|(read, _)| {
+                let target = self.0.read_target(*read).expect("a read of the module");
+                if one_walk {
+                    key_to_intermediate_definition(&mut walk, target).is_some()
+                } else {
+                    key_to_intermediate_definition(&mut self.0.use_def(), target).is_some()
+                }
+            })
+            .count()
     }
 
     /// The number of name reads of the module.
