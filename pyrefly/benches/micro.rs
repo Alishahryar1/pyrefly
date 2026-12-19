@@ -982,6 +982,89 @@ fn repeated_overwrites(c: &mut Criterion) {
     group.finish();
 }
 
+/// `functions` functions that each write `writes` distinct attributes of one object, or one of
+/// two attributes in each branch of a test with `branches`, then read the first and last. With
+/// `bad`, each function writes a `str` to that attribute instead.
+fn attribute_writes(functions: usize, writes: usize, branches: bool, bad: Option<usize>) -> String {
+    let attributes = joined(writes, "\n", |i| format!("    a{i}: int"));
+    let body = joined(writes, "\n", |i| {
+        let value = if bad == Some(i) {
+            "'x'".to_owned()
+        } else {
+            i.to_string()
+        };
+        if branches {
+            let other = (i + 1) % writes;
+            format!("    if flag:\n        o.a{i} = {value}\n    else:\n        o.a{other} = {i}")
+        } else {
+            format!("    o.a{i} = {value}")
+        }
+    });
+    let last = writes - 1;
+    let functions = joined(functions, "\n", |j| {
+        format!("def f{j}(o: C, flag: bool) -> None:\n{body}\n    print(o.a0, o.a{last})\n")
+    });
+    format!("class C:\n{attributes}\n\n{functions}")
+}
+
+/// `functions` functions that each write `writes` distinct attributes of one object, with a test
+/// after every fourth write whose branches write that attribute again and the next one, then read
+/// the first and last. With `bad`, each function writes a `str` to that attribute instead.
+fn attribute_writes_with_joins(functions: usize, writes: usize, bad: Option<usize>) -> String {
+    let attributes = joined(writes + 1, "\n", |i| format!("    a{i}: int"));
+    let body = joined(writes, "\n", |i| {
+        let value = if bad == Some(i) {
+            "'x'".to_owned()
+        } else {
+            i.to_string()
+        };
+        let join = if i % 4 == 3 {
+            format!(
+                "\n    if flag:\n        o.a{i} = 0\n    else:\n        o.a{} = 0",
+                i + 1
+            )
+        } else {
+            String::new()
+        };
+        format!("    o.a{i} = {value}{join}")
+    });
+    let last = writes - 1;
+    let functions = joined(functions, "\n", |j| {
+        format!("def f{j}(o: C, flag: bool) -> None:\n{body}\n    print(o.a0, o.a{last})\n")
+    });
+    format!("class C:\n{attributes}\n\n{functions}")
+}
+
+/// Each write of an attribute adds a layer of facets on top of the facets that the previous
+/// answer holds, so these measure keeping a long chain of layers short.
+fn facet_layers(c: &mut Criterion) {
+    let (functions, writes) = (64, 96);
+    for (name, branches, bad) in [
+        ("distinct", false, None),
+        ("distinct_error_first", false, Some(0)),
+        ("distinct_error_middle", false, Some(writes / 2)),
+        ("distinct_error_last", false, Some(writes - 1)),
+        ("branches", true, None),
+        ("branches_error_middle", true, Some(writes / 2)),
+    ] {
+        let expected = if bad.is_some() { functions } else { 0 };
+        measure(
+            c,
+            &format!("facet_layers/{name}_{writes}"),
+            attribute_writes(functions, writes, branches, bad),
+            expected,
+        );
+    }
+    for (name, bad) in [("", None), ("_error_middle", Some(20))] {
+        measure(
+            c,
+            &format!("facet_layers/joins_every_4_of_40{name}"),
+            attribute_writes_with_joins(500, 40, bad),
+            if bad.is_some() { 500 } else { 0 },
+        );
+    }
+}
+
 fn enum_members(c: &mut Criterion) {
     measure(c, "enum_member_reads_512", enum_member_reads(512), 0);
 }
@@ -2161,6 +2244,7 @@ criterion_group!(
     nested_loops,
     try_join,
     repeated_overwrites,
+    facet_layers,
     enum_members,
     enum_value_access,
     enum_exhaustiveness,
