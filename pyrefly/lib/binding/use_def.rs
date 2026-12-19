@@ -549,19 +549,6 @@ impl<'a> UseDefWalk<'a> {
         let Some(&chain_end) = self.chain_ends.get(&next) else {
             return ControlFlow::Continue(Some(next));
         };
-        if cfg!(debug_assertions) {
-            let mut key = next;
-            let mut step = self.bindings.use_def_step::<true>(key);
-            while let Step::Next(after) = step {
-                key = after;
-                step = self.bindings.use_def_step::<true>(key);
-            }
-            debug_assert_eq!(
-                step.chain_end(key),
-                Some(chain_end),
-                "a recorded chain of single steps ends elsewhere"
-            );
-        }
         self.end_chain(chain_end);
         ControlFlow::Continue(match chain_end {
             ChainEnd::Join(join) => Some(join),
@@ -574,7 +561,22 @@ impl<'a> UseDefWalk<'a> {
 
     /// Records `chain_end` as where the chain of single steps from each key of `chain_keys` ends.
     fn end_chain(&mut self, chain_end: ChainEnd) {
-        for key in self.chain_keys.drain(..) {
+        // Record from the end back. Each key's successor is then either the end itself or
+        // a key whose end we already checked. Rewalking the suffix on every cache hit would
+        // make indexing a long chain quadratic in debug builds.
+        for key in self.chain_keys.drain(..).rev() {
+            #[cfg(debug_assertions)]
+            {
+                let expected = match self.bindings.use_def_step::<true>(key) {
+                    Step::Next(next) => self
+                        .chain_ends
+                        .get(&next)
+                        .copied()
+                        .or_else(|| self.bindings.use_def_step::<true>(next).chain_end(next)),
+                    _ => None,
+                };
+                debug_assert_eq!(expected, Some(chain_end));
+            }
             self.chain_ends.insert(key, chain_end);
         }
     }
