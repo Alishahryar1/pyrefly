@@ -18,6 +18,7 @@ pub(crate) mod lsp;
 pub(crate) mod module_helpers;
 mod move_symbol_new_file;
 mod mru;
+pub(crate) mod pending_requests;
 pub(crate) mod protocol;
 pub(crate) mod queue;
 mod runnable;

@@ -110,23 +110,16 @@ fn queued_reference_cancellation_skips_search() {
     let live = interaction.client.references("sample.py", 2, 5, false);
     wait_for_dispatch(live.id().to_string());
     interaction.client.cancel_request(canceled.id());
-    let deadline = Instant::now() + timeout;
-    loop {
-        let event = events.recv_deadline(deadline).unwrap();
-        if matches!(&event.event.kind, TelemetryEventKind::LspEvent(name) if name == "CancelRequest")
-        {
-            break;
-        }
-    }
+    // The cancellation is answered when it arrives, before the first search finishes.
+    canceled
+        .expect_response_error_code(ErrorCode::RequestCanceled as i32)
+        .unwrap();
     release.send(()).unwrap();
     first
         .expect_response_with(|locations| {
             assert!(locations.is_some());
             true
         })
-        .unwrap();
-    canceled
-        .expect_response_error_code(ErrorCode::RequestCanceled as i32)
         .unwrap();
     live.expect_response_with(|locations| {
         assert!(locations.is_some());

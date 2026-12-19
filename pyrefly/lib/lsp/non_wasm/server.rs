@@ -284,7 +284,6 @@ use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
 use serde::Deserialize;
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
@@ -335,6 +334,8 @@ use crate::lsp::non_wasm::module_helpers::make_open_handle;
 use crate::lsp::non_wasm::module_helpers::module_info_to_uri;
 use crate::lsp::non_wasm::move_symbol_new_file::move_symbol_to_new_file_code_action;
 use crate::lsp::non_wasm::mru::CompletionMru;
+use crate::lsp::non_wasm::pending_requests::PendingRequests;
+use crate::lsp::non_wasm::pending_requests::Responder;
 use crate::lsp::non_wasm::protocol::Message;
 use crate::lsp::non_wasm::protocol::Request;
 use crate::lsp::non_wasm::protocol::Response;
@@ -428,7 +429,7 @@ impl From<Cancelled> for RequestError {
 
 /// Bundled parameters for finding references, grouped to keep function signatures small.
 struct FindReferencesRequest {
-    request_id: RequestId,
+    responder: Responder,
     handle: Handle,
     uri: Uri,
     position: Position,
@@ -472,6 +473,9 @@ enum DidCloseKind {
 pub(crate) trait TspInterface: Send + Sync + 'static {
     fn sender(&self) -> &Sender<Message>;
 
+    /// The main connection's unanswered requests.
+    fn pending_requests(&self) -> &Arc<PendingRequests>;
+
     fn lsp_queue(&self) -> &LspQueue;
 
     fn uris_pending_close(&self) -> &Mutex<HashMap<String, usize>>;
@@ -489,7 +493,6 @@ pub(crate) trait TspInterface: Send + Sync + 'static {
     fn process_event<'a>(
         &'a self,
         ide_transaction_manager: &mut TransactionManager<'a>,
-        canceled_requests: &mut HashSet<RequestId>,
         telemetry: &'a dyn Telemetry,
         telemetry_event: &mut TelemetryEvent,
         subsequent_mutation: bool,
@@ -1205,13 +1208,16 @@ struct CompletionResolveData {
 
 pub(crate) struct Server {
     connection: ServerConnection,
+    /// The main connection's unanswered requests.
+    pending_requests: Arc<PendingRequests>,
     lsp_queue: LspQueue,
     recheck_queue: HeavyTaskQueue,
     find_reference_queue: HeavyTaskQueue,
     /// A slow lens search must not block interactive reference searches or renames.
     code_lens_queue: HeavyTaskQueue,
-    /// Serializes lens reader creation with commits. Tokens stay in `cancellation_handles`.
-    reference_code_lens_request: Mutex<Option<RequestId>>,
+    /// Serializes lens reader creation with commits, and holds the cancellation handle of
+    /// the running lens search.
+    reference_code_lens_request: Mutex<Option<CancellationHandle>>,
     sourcedb_queue: HeavyTaskQueue,
     /// Any configs whose find cache should be invalidated.
     invalidated_source_dbs: Mutex<SmallSet<ArcId<Box<dyn SourceDatabase + 'static>>>>,
@@ -1262,7 +1268,6 @@ pub(crate) struct Server {
     /// performed with best effort up to certain limit of user files. When the workspace changes,
     /// we rely on file watchers to catch up.
     indexed_workspaces: Mutex<HashSet<PathBuf>>,
-    cancellation_handles: Mutex<HashMap<RequestId, CancellationHandle>>,
     /// A thread pool for transactions run in the lsp_loop to avoid possibly waiting on thread pool
     /// operations in another thread.
     lsp_thread_pool: ThreadPool,
@@ -1566,7 +1571,16 @@ fn dispatch_lsp_events(server: &Server, reader: &mut MessageReader) {
                     shutdown_finish(server.sender(), reader, x.id);
                     break;
                 }
-                if server.lsp_queue().send(LspEvent::LspRequest(x)).is_err() {
+                // `None` means another unanswered request has this ID; the registry has
+                // already answered this one with an error.
+                let Some(responder) = server.pending_requests().register(x.id.clone()) else {
+                    continue;
+                };
+                if server
+                    .lsp_queue()
+                    .send(LspEvent::LspRequest(x, responder))
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -1663,7 +1677,8 @@ fn dispatch_lsp_events(server: &Server, reader: &mut MessageReader) {
                         Id::Int(i) => RequestId::from(i),
                         Id::String(s) => RequestId::from(s),
                     };
-                    server.lsp_queue().send(LspEvent::CancelRequest(id))
+                    server.pending_requests().cancel(&id);
+                    Ok(())
                 } else if as_notification::<ExitNotification>(&x).is_some() {
                     // Send LspEvent::Exit and stop listening
                     break;
@@ -2221,28 +2236,6 @@ impl Server {
         self.completion_mru.lock().record(label, auto_import_text);
     }
 
-    fn extract_request_params_or_send_err_response<T>(
-        &self,
-        params: Result<T::Params, serde_json::Error>,
-        id: &RequestId,
-    ) -> Option<T::Params>
-    where
-        T: lsp_types::Request,
-        T::Params: DeserializeOwned,
-    {
-        match params {
-            Ok(params) => Some(params),
-            Err(err) => {
-                self.send_response(Response::new_err(
-                    id.clone(),
-                    ErrorCode::InvalidParams as i32,
-                    err.to_string(),
-                ));
-                None
-            }
-        }
-    }
-
     fn decrement_uri_pending_close(&self, uri: &Uri) {
         let mut uris_pending_close = self.uris_pending_close.lock();
         let Some(count) = uris_pending_close.get_mut(uri.path()) else {
@@ -2259,7 +2252,6 @@ impl Server {
     fn process_event<'a>(
         &'a self,
         ide_transaction_manager: &mut TransactionManager<'a>,
-        canceled_requests: &mut HashSet<RequestId>,
         telemetry: &'a dyn Telemetry,
         telemetry_event: &mut TelemetryEvent,
         // After this event there is another mutation
@@ -2312,14 +2304,6 @@ impl Server {
                 // This does mean that iterating handles + sending diagnostics would become blocking.
                 // But in practice though the operations are usually cheap so it's OK.
                 self.publish_workspace_diagnostics_if_enabled();
-            }
-            LspEvent::CancelRequest(id) => {
-                telemetry_event.request_id = Some(id.to_string());
-                info!("We should cancel request {id:?}");
-                if let Some(cancellation_handle) = self.cancellation_handles.lock().remove(&id) {
-                    cancellation_handle.cancel();
-                }
-                canceled_requests.insert(id);
             }
             LspEvent::InvalidateConfigFind => {
                 let mut lock = self.invalidated_source_dbs.lock();
@@ -2503,7 +2487,7 @@ impl Server {
                     info!("Response for unknown request: {x:?}");
                 }
             }
-            LspEvent::LspRequest(x) => {
+            LspEvent::LspRequest(x, responder) => {
                 // Clone (not take): a debounced inlay hint is re-enqueued below
                 // and re-enters this arm, so `x` must retain its activity_key for
                 // the re-delivered request's telemetry.
@@ -2538,27 +2522,20 @@ impl Server {
                     TypeErrorDisplayStatusRequest::METHOD.as_str(),
                 ];
 
-                let in_cancelled_requests = canceled_requests.remove(&x.id);
-                if in_cancelled_requests
-                    || (subsequent_mutation && !ONLY_ONCE.contains(&x.method.as_str()))
-                {
-                    telemetry_event.cancel_reason = Some(if in_cancelled_requests {
-                        TelemetryCancelReason::Client
-                    } else {
-                        TelemetryCancelReason::QueuedMutation
-                    });
+                // The reader thread answered the cancellation when it arrived.
+                if !responder.is_pending() {
+                    telemetry_event.cancel_reason = Some(TelemetryCancelReason::Client);
+                    info!("Request {} ({}) is canceled by the client", x.method, x.id);
+                    return Ok(ProcessEvent::Continue);
+                }
+                if subsequent_mutation && !ONLY_ONCE.contains(&x.method.as_str()) {
+                    telemetry_event.cancel_reason = Some(TelemetryCancelReason::QueuedMutation);
                     let message = format!(
-                        "Request {} ({}) is canceled due to {}",
-                        x.method,
-                        x.id,
-                        if in_cancelled_requests {
-                            "explicit cancellation"
-                        } else {
-                            "subsequent mutation"
-                        }
+                        "Request {} ({}) is canceled due to subsequent mutation",
+                        x.method, x.id,
                     );
                     info!("{message}");
-                    self.send_response(Response::new_err(
+                    responder.send(Response::new_err(
                         x.id,
                         ErrorCode::RequestCanceled as i32,
                         message,
@@ -2575,15 +2552,19 @@ impl Server {
                     && let Some(remaining) = self.inlay_hint_debounce_remaining(&x)
                 {
                     if let Some(superseded) = self.lsp_queue.send_delayed(
-                        QueuedEvent::from_parts(queue_id, LspEvent::LspRequest(x), enqueued_at),
+                        QueuedEvent::from_parts(
+                            queue_id,
+                            LspEvent::LspRequest(x, responder),
+                            enqueued_at,
+                        ),
                         Instant::now() + remaining,
                     ) {
                         let (_, superseded, _) = superseded.into_parts();
-                        let LspEvent::LspRequest(superseded) = superseded else {
+                        let LspEvent::LspRequest(superseded, superseded_responder) = superseded
+                        else {
                             unreachable!("only LSP requests enter the delayed queue")
                         };
-                        canceled_requests.remove(&superseded.id);
-                        self.send_response(Response::new_err(
+                        superseded_responder.send(Response::new_err(
                             superseded.id,
                             ErrorCode::RequestCanceled as i32,
                             "Superseded by a newer inlay hint request".to_owned(),
@@ -2595,13 +2576,11 @@ impl Server {
                 let mut transaction =
                     ide_transaction_manager.non_committable_transaction(&self.state);
 
-                // Store cancellation handle so the recheck thread can cancel this
-                // request if it needs to commit.
-                let request_id_for_cancel = x.id.clone();
-                let request_cancellation = transaction.get_cancellation_handle();
-                self.cancellation_handles
-                    .lock()
-                    .insert(request_id_for_cancel.clone(), request_cancellation.dupe());
+                // A background task that the handler queues keeps this handle until it
+                // attaches its own, so cancelling it also stops the task before it starts.
+                // Restoring the saved transaction replaces its handle, so the handle stops
+                // nothing else.
+                responder.attach_cancellation(transaction.get_cancellation_handle());
 
                 // Set up immediate per-call telemetry for ad-hoc solves. Each solve event is
                 // logged the instant it completes rather than batched.
@@ -2623,217 +2602,210 @@ impl Server {
                 );
                 info!("Handling non-canceled request {} ({})", x.method, &x.id);
                 if let Some(params) = as_request::<DefinitionRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<DefinitionRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let response = match self.goto_definition(&mut transaction, params) {
-                            Ok(response) => response,
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                None
-                            }
-                        };
-                        self.send_response(new_response(x.id, Ok(response)));
-                    }
-                } else if let Some(params) = as_request::<DeclarationRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<DeclarationRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let response = match self
-                            .goto_declaration(&transaction, params.text_document_position_params)
-                        {
-                            Ok(response) => response,
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                None
-                            }
-                        };
-                        self.send_response(new_response(x.id, Ok(response)));
-                    }
-                } else if let Some(params) = as_request::<TypeDefinitionRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<TypeDefinitionRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let response = match self.goto_type_definition(&transaction, params) {
-                            Ok(response) => response,
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                None
-                            }
-                        };
-                        self.send_response(new_response(x.id, Ok(response)));
-                    }
-                } else if let Some(params) = as_request::<ImplementationRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<ImplementationRequest>(
-                            params, &x.id,
-                        )
-                        && let Err(reason) = self.async_go_to_implementations(
-                            x.id.clone(),
-                            &transaction,
-                            params,
-                            telemetry_event.activity_key.clone(),
-                        )
-                    {
-                        self.send_response(new_response(x.id, Ok(None::<()>)));
-                        telemetry_event.set_empty_response_reason(reason);
-                    }
-                } else if let Some(params) = as_request::<CodeActionRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<CodeActionRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let sub_task_telemetry = SubTaskTelemetry::new(telemetry, telemetry_event);
-                        let response =
-                            match self.code_action(&mut transaction, params, sub_task_telemetry) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let response = match self.goto_definition(&mut transaction, params) {
                                 Ok(response) => response,
                                 Err(reason) => {
                                     telemetry_event.set_empty_response_reason(reason);
                                     None
                                 }
                             };
-                        self.send_response(new_response(x.id, Ok(response)));
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
                     }
-                } else if let Some(params) = as_request::<CompletionRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<CompletionRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        match self.completion(&transaction, params) {
-                            Ok(response) => {
-                                self.send_response(new_response(x.id, Ok(response)));
-                            }
-                            Err(reason) => {
-                                self.send_response(new_response(
-                                    x.id,
-                                    Ok(None::<CompletionResponse>),
-                                ));
+                } else if let Some(params) = as_request::<DeclarationRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let response = match self.goto_declaration(
+                                &transaction,
+                                params.text_document_position_params,
+                            ) {
+                                Ok(response) => response,
+                                Err(reason) => {
+                                    telemetry_event.set_empty_response_reason(reason);
+                                    None
+                                }
+                            };
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
+                    }
+                } else if let Some(params) = as_request::<TypeDefinitionRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let response = match self.goto_type_definition(&transaction, params) {
+                                Ok(response) => response,
+                                Err(reason) => {
+                                    telemetry_event.set_empty_response_reason(reason);
+                                    None
+                                }
+                            };
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
+                    }
+                } else if let Some(params) = as_request::<ImplementationRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            if let Err((reason, responder)) = self.async_go_to_implementations(
+                                responder,
+                                &transaction,
+                                params,
+                                telemetry_event.activity_key.clone(),
+                            ) {
+                                responder.send(new_response(x.id, Ok(None::<()>)));
                                 telemetry_event.set_empty_response_reason(reason);
                             }
                         }
                     }
+                } else if let Some(params) = as_request::<CodeActionRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let sub_task_telemetry =
+                                SubTaskTelemetry::new(telemetry, telemetry_event);
+                            let response = match self.code_action(
+                                &mut transaction,
+                                params,
+                                sub_task_telemetry,
+                            ) {
+                                Ok(response) => response,
+                                Err(reason) => {
+                                    telemetry_event.set_empty_response_reason(reason);
+                                    None
+                                }
+                            };
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
+                    }
+                } else if let Some(params) = as_request::<CompletionRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => match self.completion(&transaction, params) {
+                            Ok(response) => {
+                                responder.send(new_response(x.id, Ok(response)));
+                            }
+                            Err(reason) => {
+                                responder.send(new_response(x.id, Ok(None::<CompletionResponse>)));
+                                telemetry_event.set_empty_response_reason(reason);
+                            }
+                        },
+                    }
                 } else if let Some(params) = as_request::<CompletionResolveRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<CompletionResolveRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        self.record_completion_mru(&params);
-                        let item = self.completion_resolve(&transaction, params);
-                        self.send_response(new_response(x.id, Ok(item)));
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            self.record_completion_mru(&params);
+                            let item = self.completion_resolve(&transaction, params);
+                            responder.send(new_response(x.id, Ok(item)));
+                        }
                     }
                 } else if let Some(params) = as_request::<DocumentHighlightRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<DocumentHighlightRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let response = match self.document_highlight(&transaction, params) {
-                            Ok(response) => response,
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                None
-                            }
-                        };
-                        self.send_response(new_response(x.id, Ok(response)));
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let response = match self.document_highlight(&transaction, params) {
+                                Ok(response) => response,
+                                Err(reason) => {
+                                    telemetry_event.set_empty_response_reason(reason);
+                                    None
+                                }
+                            };
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
                     }
                 } else if let Some(params) = as_request::<ReferencesRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<ReferencesRequest>(
-                            params, &x.id,
-                        )
-                        && let Err(reason) = self.references(
-                            x.id.clone(),
-                            &transaction,
-                            params,
-                            telemetry_event.activity_key.clone(),
-                        )
-                    {
-                        self.send_response(new_response(x.id, Ok(None::<()>)));
-                        telemetry_event.set_empty_response_reason(reason);
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            if let Err((reason, responder)) = self.references(
+                                responder,
+                                &transaction,
+                                params,
+                                telemetry_event.activity_key.clone(),
+                            ) {
+                                responder.send(new_response(x.id, Ok(None::<()>)));
+                                telemetry_event.set_empty_response_reason(reason);
+                            }
+                        }
                     }
                 } else if let Some(params) = as_request::<PrepareRenameRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<PrepareRenameRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let response = match self
-                            .prepare_rename(&transaction, params.text_document_position_params)
-                        {
-                            Ok(Ok(range)) => new_response(x.id, Ok(Some(range))),
-                            Ok(Err(RenameRefusal::NotRenamable)) => {
-                                new_response(x.id, Ok(None::<()>))
-                            }
-                            Ok(Err(refusal)) => rename_refusal_response(x.id, &refusal),
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                new_response(x.id, Ok(None::<()>))
-                            }
-                        };
-                        self.send_response(response);
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let response = match self
+                                .prepare_rename(&transaction, params.text_document_position_params)
+                            {
+                                Ok(Ok(range)) => new_response(x.id, Ok(Some(range))),
+                                Ok(Err(RenameRefusal::NotRenamable)) => {
+                                    new_response(x.id, Ok(None::<()>))
+                                }
+                                Ok(Err(refusal)) => rename_refusal_response(x.id, &refusal),
+                                Err(reason) => {
+                                    telemetry_event.set_empty_response_reason(reason);
+                                    new_response(x.id, Ok(None::<()>))
+                                }
+                            };
+                            responder.send(response);
+                        }
                     }
                 } else if let Some(params) = as_request::<RenameRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<RenameRequest>(params, &x.id)
-                    {
-                        // First check if rename is allowed via prepare_rename. If a rename is not allowed we
-                        // send back an error. Otherwise we continue with the rename operation.
-                        match self.prepare_rename(
-                            &transaction,
-                            params.text_document_position_params.clone(),
-                        ) {
-                            Ok(Ok(_range)) => {
-                                if let Err(reason) = self.rename(
-                                    x.id.clone(),
-                                    &transaction,
-                                    params,
-                                    telemetry_event.activity_key.clone(),
-                                ) {
-                                    self.send_response(new_response(x.id, Ok(None::<()>)));
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            // First check if rename is allowed via prepare_rename. If a rename is not allowed we
+                            // send back an error. Otherwise we continue with the rename operation.
+                            match self.prepare_rename(
+                                &transaction,
+                                params.text_document_position_params.clone(),
+                            ) {
+                                Ok(Ok(_range)) => {
+                                    if let Err((reason, responder)) = self.rename(
+                                        responder,
+                                        &transaction,
+                                        params,
+                                        telemetry_event.activity_key.clone(),
+                                    ) {
+                                        responder.send(new_response(x.id, Ok(None::<()>)));
+                                        telemetry_event.set_empty_response_reason(reason);
+                                    }
+                                }
+                                Ok(Err(refusal)) => {
+                                    responder.send(rename_refusal_response(x.id, &refusal));
+                                }
+                                Err(reason) => {
+                                    responder.send(new_response(x.id, Ok(None::<()>)));
                                     telemetry_event.set_empty_response_reason(reason);
                                 }
-                            }
-                            Ok(Err(refusal)) => {
-                                self.send_response(rename_refusal_response(x.id, &refusal));
-                            }
-                            Err(reason) => {
-                                self.send_response(new_response(x.id, Ok(None::<()>)));
-                                telemetry_event.set_empty_response_reason(reason);
                             }
                         }
                     }
                 } else if let Some(params) = as_request::<SignatureHelpRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<SignatureHelpRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let response = match self.signature_help(&transaction, params) {
-                            Ok(response) => response,
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                None
-                            }
-                        };
-                        self.send_response(new_response(x.id, Ok(response)));
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let response = match self.signature_help(&transaction, params) {
+                                Ok(response) => response,
+                                Err(reason) => {
+                                    telemetry_event.set_empty_response_reason(reason);
+                                    None
+                                }
+                            };
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
                     }
                 } else if let Some(params) = as_request::<HoverRequestWithVerbosity>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<HoverRequestWithVerbosity>(
-                            params, &x.id,
-                        )
-                    {
-                        let response =
-                            match self.hover(&transaction, params.params, params.verbosity_level) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let response = match self.hover(
+                                &transaction,
+                                params.params,
+                                params.verbosity_level,
+                            ) {
                                 Ok(response) => response,
                                 Err(reason) => {
                                     telemetry_event.set_empty_response_reason(reason);
@@ -2844,410 +2816,392 @@ impl Server {
                                 hover: result.hover,
                                 can_increase_verbosity: result.can_increase_verbosity,
                             });
-                        self.send_response(new_response(x.id, Ok(response)));
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
                     }
                 } else if let Some(params) = as_request::<InlayHintRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<InlayHintRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let response = match self.inlay_hints(&transaction, params) {
-                            Ok(response) => response,
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                None
-                            }
-                        };
-                        self.send_response(new_response(x.id, Ok(response)));
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let response = match self.inlay_hints(&transaction, params) {
+                                Ok(response) => response,
+                                Err(reason) => {
+                                    telemetry_event.set_empty_response_reason(reason);
+                                    None
+                                }
+                            };
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
                     }
                 } else if let Some(params) = as_request::<InlayHintResolveRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<InlayHintResolveRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let hint = self.inlay_hint_resolve(&transaction, params);
-                        self.send_response(new_response(x.id, Ok(hint)));
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let hint = self.inlay_hint_resolve(&transaction, params);
+                            responder.send(new_response(x.id, Ok(hint)));
+                        }
                     }
                 } else if let Some(params) = as_request::<OverrideCodeLensRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<OverrideCodeLensRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        match self.async_override_code_lens(
-                            x.id.clone(),
-                            params,
-                            telemetry_event.activity_key.clone(),
-                        ) {
-                            Ok(()) => {}
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                self.send_response(new_response(
-                                    x.id,
-                                    Ok(Vec::<OverrideCodeLensTargets>::new()),
-                                ));
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            match self.async_override_code_lens(
+                                responder,
+                                params,
+                                telemetry_event.activity_key.clone(),
+                            ) {
+                                Ok(()) => {}
+                                Err((reason, responder)) => {
+                                    telemetry_event.set_empty_response_reason(reason);
+                                    responder.send(new_response(
+                                        x.id,
+                                        Ok(Vec::<OverrideCodeLensTargets>::new()),
+                                    ));
+                                }
                             }
                         }
                     }
                 } else if let Some(params) = as_request::<CodeLensRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<CodeLensRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        self.set_file_stats(params.text_document.uri.clone(), telemetry_event);
-                        let response = match self.code_lens(&transaction, params) {
-                            Ok(response) => response,
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                None
-                            }
-                        };
-                        self.send_response(new_response(x.id, Ok(response)));
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            self.set_file_stats(params.text_document.uri.clone(), telemetry_event);
+                            let response = match self.code_lens(&transaction, params) {
+                                Ok(response) => response,
+                                Err(reason) => {
+                                    telemetry_event.set_empty_response_reason(reason);
+                                    None
+                                }
+                            };
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
                     }
                 } else if let Some(params) = as_request::<CodeLensResolveRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<CodeLensResolveRequest>(
-                            params, &x.id,
-                        )
-                        && let Err(error) = self.resolve_code_lens(
-                            x.id.clone(),
-                            &transaction,
-                            &params,
-                            telemetry_event.activity_key.clone(),
-                        )
-                    {
-                        if let code_lens::CodeLensError::Unavailable(reason) = &error {
-                            telemetry_event.set_empty_response_reason(reason.clone());
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            if let Err((error, responder)) = self.resolve_code_lens(
+                                responder,
+                                &transaction,
+                                &params,
+                                telemetry_event.activity_key.clone(),
+                            ) {
+                                if let code_lens::CodeLensError::Unavailable(reason) = &error {
+                                    telemetry_event.set_empty_response_reason(reason.clone());
+                                }
+                                responder.send(error.into_response(x.id, params));
+                            }
                         }
-                        self.send_response(error.into_response(x.id, params));
                     }
                 } else if let Some(params) = as_request::<SemanticTokensRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<SemanticTokensRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let response = match self.semantic_tokens_full(&transaction, params) {
-                            Ok(response) => response,
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                None
-                            }
-                        };
-                        self.send_response(new_response(x.id, Ok(response)));
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let response = match self.semantic_tokens_full(&transaction, params) {
+                                Ok(response) => response,
+                                Err(reason) => {
+                                    telemetry_event.set_empty_response_reason(reason);
+                                    None
+                                }
+                            };
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
                     }
                 } else if let Some(params) = as_request::<SemanticTokensDeltaRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<SemanticTokensDeltaRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let response = match self.semantic_tokens_full_delta(&transaction, params) {
-                            Ok(response) => response,
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                None
-                            }
-                        };
-                        self.send_response(new_response(x.id, Ok(response)));
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let response =
+                                match self.semantic_tokens_full_delta(&transaction, params) {
+                                    Ok(response) => response,
+                                    Err(reason) => {
+                                        telemetry_event.set_empty_response_reason(reason);
+                                        None
+                                    }
+                                };
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
                     }
                 } else if let Some(params) = as_request::<SemanticTokensRangeRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<SemanticTokensRangeRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let response = match self.semantic_tokens_ranged(&transaction, params) {
-                            Ok(response) => response,
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                None
-                            }
-                        };
-                        self.send_response(new_response(x.id, Ok(response)));
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let response = match self.semantic_tokens_ranged(&transaction, params) {
+                                Ok(response) => response,
+                                Err(reason) => {
+                                    telemetry_event.set_empty_response_reason(reason);
+                                    None
+                                }
+                            };
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
                     }
                 } else if let Some(params) = as_request::<DocumentSymbolRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<DocumentSymbolRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let response = match self.document_symbol(&transaction, params) {
-                            Ok(response) => response,
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                None
-                            }
-                        };
-                        self.send_response(new_response(x.id, Ok(response)));
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let response = match self.document_symbol(&transaction, params) {
+                                Ok(response) => response,
+                                Err(reason) => {
+                                    telemetry_event.set_empty_response_reason(reason);
+                                    None
+                                }
+                            };
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
                     }
                 } else if let Some(params) = as_request::<WorkspaceSymbolRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<WorkspaceSymbolRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let response = match self.workspace_symbols(
-                            &transaction,
-                            &params.query,
-                            telemetry,
-                            telemetry_event,
-                        ) {
-                            Ok(symbols) => new_response(
-                                x.id,
-                                Ok(WorkspaceSymbolResponse::SymbolInformationList(symbols)),
-                            ),
-                            Err(err) => {
-                                let message = format!("Request {} failed: {err:#}", x.id);
-                                warn!("{message}");
-                                Response::new_err(x.id, ErrorCode::InternalError as i32, message)
-                            }
-                        };
-                        self.send_response(response);
-                    }
-                } else if let Some(params) = as_request::<DocumentDiagnosticRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<DocumentDiagnosticRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let mut report = self.document_diagnostics(&transaction, params);
-                        if self.diagnostic_markdown_support {
-                            apply_markdown_to_document_report(&mut report);
-                        }
-                        self.send_response(Response {
-                            id: x.id,
-                            result: Some(serde_json::to_value(report).unwrap()),
-                            error: None,
-                        });
-                    }
-                } else if let Some(params) = as_request::<ProvideType>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<ProvideType>(params, &x.id)
-                    {
-                        // provide_type loads unopened files via transaction.run().
-                        // A concurrent config recheck can cancel the transaction,
-                        // silently aborting the load. Prevent this by detaching the
-                        // cancellation handle and resetting it before the handler runs.
-                        self.cancellation_handles
-                            .lock()
-                            .remove(&request_id_for_cancel);
-                        transaction.reset_cancellation();
-                        self.send_response(new_response(
-                            x.id,
-                            Ok(self.provide_type(&mut transaction, params)),
-                        ));
-                    }
-                } else if let Some(params) = as_request::<WillRenameFilesRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<WillRenameFilesRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let supports_document_changes = self
-                            .initialize_params
-                            .capabilities
-                            .workspace
-                            .as_ref()
-                            .and_then(|w| w.workspace_edit.as_ref())
-                            .and_then(|we| we.document_changes)
-                            .unwrap_or(false);
-                        self.send_response(new_response(
-                            x.id,
-                            Ok(self.will_rename_files(
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let response = match self.workspace_symbols(
                                 &transaction,
-                                params,
-                                supports_document_changes,
-                            )),
-                        ));
-                    }
-                } else if let Some(params) = as_request::<FoldingRangeRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<FoldingRangeRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let result = match self.folding_ranges(&transaction, params) {
-                            Ok(response) => response.unwrap_or_default(),
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                Vec::new()
-                            }
-                        };
-                        self.send_response(new_response(x.id, Ok(result)));
-                    }
-                } else if let Some(params) = as_request::<SelectionRangeRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<SelectionRangeRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let response = match self.selection_ranges(&transaction, params) {
-                            Ok(response) => response,
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                None
-                            }
-                        };
-                        self.send_response(new_response(x.id, Ok(response)));
-                    }
-                } else if let Some(params) = as_request::<CallHierarchyPrepareRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<CallHierarchyPrepareRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let response = match self.prepare_call_hierarchy(&transaction, params) {
-                            Ok(response) => response,
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                None
-                            }
-                        };
-                        self.send_response(new_response(x.id, Ok(response)));
-                    }
-                } else if let Some(params) = as_request::<CallHierarchyIncomingCallsRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<CallHierarchyIncomingCallsRequest>(
-                            params, &x.id,
-                        )
-                        && let Err(reason) = self.async_call_hierarchy_incoming_calls(
-                            x.id.clone(),
-                            &transaction,
-                            params,
-                            telemetry_event.activity_key.clone(),
-                        )
-                    {
-                        self.send_response(new_response(x.id, Ok(None::<()>)));
-                        telemetry_event.set_empty_response_reason(reason);
-                    }
-                } else if let Some(params) = as_request::<CallHierarchyOutgoingCallsRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<CallHierarchyOutgoingCallsRequest>(
-                            params, &x.id,
-                        )
-                        && let Err(reason) = self.async_call_hierarchy_outgoing_calls(
-                            x.id.clone(),
-                            &transaction,
-                            params,
-                            telemetry_event.activity_key.clone(),
-                        )
-                    {
-                        self.send_response(new_response(x.id, Ok(None::<()>)));
-                        telemetry_event.set_empty_response_reason(reason);
-                    }
-                } else if let Some(params) = as_request::<TypeHierarchyPrepareRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<TypeHierarchyPrepareRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let response = match self.prepare_type_hierarchy(&transaction, params) {
-                            Ok(response) => response,
-                            Err(reason) => {
-                                telemetry_event.set_empty_response_reason(reason);
-                                None
-                            }
-                        };
-                        self.send_response(new_response(x.id, Ok(response)));
-                    }
-                } else if let Some(params) = as_request::<TypeHierarchySupertypesRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<TypeHierarchySupertypesRequest>(
-                            params, &x.id,
-                        )
-                        && let Err(reason) = self.async_type_hierarchy_supertypes(
-                            x.id.clone(),
-                            &transaction,
-                            params,
-                            telemetry_event.activity_key.clone(),
-                        )
-                    {
-                        self.send_response(new_response(x.id, Ok(None::<()>)));
-                        telemetry_event.set_empty_response_reason(reason);
-                    }
-                } else if let Some(params) = as_request::<TypeHierarchySubtypesRequest>(&x) {
-                    if let Some(params) = self
-                        .extract_request_params_or_send_err_response::<TypeHierarchySubtypesRequest>(
-                            params, &x.id,
-                        )
-                        && let Err(reason) = self.async_type_hierarchy_subtypes(
-                            x.id.clone(),
-                            &transaction,
-                            params,
-                            telemetry_event.activity_key.clone(),
-                        )
-                    {
-                        self.send_response(new_response(x.id, Ok(None::<()>)));
-                        telemetry_event.set_empty_response_reason(reason);
-                    }
-                } else if let Some(params) = as_request::<DocstringRangesRequest>(&x) {
-                    if let Some(text_document) = self
-                        .extract_request_params_or_send_err_response::<DocstringRangesRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let ranges = self
-                            .docstring_ranges(&transaction, &text_document)
-                            .unwrap_or_default();
-                        self.send_response(new_response(x.id, Ok(ranges)));
-                    }
-                } else if let Some(params) = as_request::<TypeErrorDisplayStatusRequest>(&x) {
-                    if let Some(text_document) = self
-                        .extract_request_params_or_send_err_response::<TypeErrorDisplayStatusRequest>(
-                            params, &x.id,
-                        )
-                    {
-                        let response = if let Some(path) =
-                            self.path_for_uri_or_notebook_cell(&text_document.uri)
-                        {
-                            self.type_error_display_status_response(path.as_path())
-                        } else {
-                            // No file — fall back to NoConfigFile in whatever
-                            // shape the client requested.
-                            match self.type_error_display_status_version {
-                                TypeErrorDisplayStatusVersion::V1 => {
-                                    TypeErrorDisplayStatusResponse::V1(
-                                        TypeErrorDisplayStatus::NoConfigFile,
+                                &params.query,
+                                telemetry,
+                                telemetry_event,
+                            ) {
+                                Ok(symbols) => new_response(
+                                    x.id,
+                                    Ok(WorkspaceSymbolResponse::SymbolInformationList(symbols)),
+                                ),
+                                Err(err) => {
+                                    let message = format!("Request {} failed: {err:#}", x.id);
+                                    warn!("{message}");
+                                    Response::new_err(
+                                        x.id,
+                                        ErrorCode::InternalError as i32,
+                                        message,
                                     )
                                 }
-                                TypeErrorDisplayStatusVersion::V2 => {
-                                    TypeErrorDisplayStatusResponse::V2(default_v2_response(
-                                        self.server_version.clone(),
-                                    ))
-                                }
+                            };
+                            responder.send(response);
+                        }
+                    }
+                } else if let Some(params) = as_request::<DocumentDiagnosticRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let mut report = self.document_diagnostics(&transaction, params);
+                            if self.diagnostic_markdown_support {
+                                apply_markdown_to_document_report(&mut report);
                             }
-                        };
-                        self.send_response(new_response(x.id, Ok(response)));
+                            responder.send(Response {
+                                id: x.id,
+                                result: Some(serde_json::to_value(report).unwrap()),
+                                error: None,
+                            });
+                        }
+                    }
+                } else if let Some(params) = as_request::<ProvideType>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            // provide_type loads unopened files via transaction.run().
+                            // A concurrent config recheck can cancel the transaction,
+                            // silently aborting the load. Prevent this by detaching the
+                            // cancellation handle and resetting it before the handler runs.
+                            responder.detach_cancellation();
+                            transaction.reset_cancellation();
+                            responder.send(new_response(
+                                x.id,
+                                Ok(self.provide_type(&mut transaction, params)),
+                            ));
+                        }
+                    }
+                } else if let Some(params) = as_request::<WillRenameFilesRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let supports_document_changes = self
+                                .initialize_params
+                                .capabilities
+                                .workspace
+                                .as_ref()
+                                .and_then(|w| w.workspace_edit.as_ref())
+                                .and_then(|we| we.document_changes)
+                                .unwrap_or(false);
+                            responder.send(new_response(
+                                x.id,
+                                Ok(self.will_rename_files(
+                                    &transaction,
+                                    params,
+                                    supports_document_changes,
+                                )),
+                            ));
+                        }
+                    }
+                } else if let Some(params) = as_request::<FoldingRangeRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let result = match self.folding_ranges(&transaction, params) {
+                                Ok(response) => response.unwrap_or_default(),
+                                Err(reason) => {
+                                    telemetry_event.set_empty_response_reason(reason);
+                                    Vec::new()
+                                }
+                            };
+                            responder.send(new_response(x.id, Ok(result)));
+                        }
+                    }
+                } else if let Some(params) = as_request::<SelectionRangeRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let response = match self.selection_ranges(&transaction, params) {
+                                Ok(response) => response,
+                                Err(reason) => {
+                                    telemetry_event.set_empty_response_reason(reason);
+                                    None
+                                }
+                            };
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
+                    }
+                } else if let Some(params) = as_request::<CallHierarchyPrepareRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let response = match self.prepare_call_hierarchy(&transaction, params) {
+                                Ok(response) => response,
+                                Err(reason) => {
+                                    telemetry_event.set_empty_response_reason(reason);
+                                    None
+                                }
+                            };
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
+                    }
+                } else if let Some(params) = as_request::<CallHierarchyIncomingCallsRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            if let Err((reason, responder)) = self
+                                .async_call_hierarchy_incoming_calls(
+                                    responder,
+                                    &transaction,
+                                    params,
+                                    telemetry_event.activity_key.clone(),
+                                )
+                            {
+                                responder.send(new_response(x.id, Ok(None::<()>)));
+                                telemetry_event.set_empty_response_reason(reason);
+                            }
+                        }
+                    }
+                } else if let Some(params) = as_request::<CallHierarchyOutgoingCallsRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            if let Err((reason, responder)) = self
+                                .async_call_hierarchy_outgoing_calls(
+                                    responder,
+                                    &transaction,
+                                    params,
+                                    telemetry_event.activity_key.clone(),
+                                )
+                            {
+                                responder.send(new_response(x.id, Ok(None::<()>)));
+                                telemetry_event.set_empty_response_reason(reason);
+                            }
+                        }
+                    }
+                } else if let Some(params) = as_request::<TypeHierarchyPrepareRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            let response = match self.prepare_type_hierarchy(&transaction, params) {
+                                Ok(response) => response,
+                                Err(reason) => {
+                                    telemetry_event.set_empty_response_reason(reason);
+                                    None
+                                }
+                            };
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
+                    }
+                } else if let Some(params) = as_request::<TypeHierarchySupertypesRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            if let Err((reason, responder)) = self.async_type_hierarchy_supertypes(
+                                responder,
+                                &transaction,
+                                params,
+                                telemetry_event.activity_key.clone(),
+                            ) {
+                                responder.send(new_response(x.id, Ok(None::<()>)));
+                                telemetry_event.set_empty_response_reason(reason);
+                            }
+                        }
+                    }
+                } else if let Some(params) = as_request::<TypeHierarchySubtypesRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(params) => {
+                            if let Err((reason, responder)) = self.async_type_hierarchy_subtypes(
+                                responder,
+                                &transaction,
+                                params,
+                                telemetry_event.activity_key.clone(),
+                            ) {
+                                responder.send(new_response(x.id, Ok(None::<()>)));
+                                telemetry_event.set_empty_response_reason(reason);
+                            }
+                        }
+                    }
+                } else if let Some(params) = as_request::<DocstringRangesRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(text_document) => {
+                            let ranges = self
+                                .docstring_ranges(&transaction, &text_document)
+                                .unwrap_or_default();
+                            responder.send(new_response(x.id, Ok(ranges)));
+                        }
+                    }
+                } else if let Some(params) = as_request::<TypeErrorDisplayStatusRequest>(&x) {
+                    match params {
+                        Err(response) => responder.send(response),
+                        Ok(text_document) => {
+                            let response = if let Some(path) =
+                                self.path_for_uri_or_notebook_cell(&text_document.uri)
+                            {
+                                self.type_error_display_status_response(path.as_path())
+                            } else {
+                                // No file — fall back to NoConfigFile in whatever
+                                // shape the client requested.
+                                match self.type_error_display_status_version {
+                                    TypeErrorDisplayStatusVersion::V1 => {
+                                        TypeErrorDisplayStatusResponse::V1(
+                                            TypeErrorDisplayStatus::NoConfigFile,
+                                        )
+                                    }
+                                    TypeErrorDisplayStatusVersion::V2 => {
+                                        TypeErrorDisplayStatusResponse::V2(default_v2_response(
+                                            self.server_version.clone(),
+                                        ))
+                                    }
+                                }
+                            };
+                            responder.send(new_response(x.id, Ok(response)));
+                        }
                     }
                 } else if &x.method == "testing/doNotCommitNextRecheck" {
                     self.do_not_commit_recheck.store(true, Ordering::SeqCst);
                     info!("Set do_not_commit_recheck flag to true");
-                    self.send_response(new_response(x.id, Ok(())));
+                    responder.send(new_response(x.id, Ok(())));
                 } else if &x.method == "testing/continueRecheck" {
                     self.do_not_commit_recheck.store(false, Ordering::SeqCst);
                     info!("Set do_not_commit_recheck flag to false");
-                    self.send_response(new_response(x.id, Ok(())));
+                    responder.send(new_response(x.id, Ok(())));
                 } else {
-                    self.send_response(Response::new_err(
+                    responder.send(Response::new_err(
                         x.id.clone(),
                         ErrorCode::MethodNotFound as i32,
                         format!("Unknown request: {}", x.method),
                     ));
                     info!("Unhandled request: {x:?}");
-                }
-                {
-                    let mut handles = self.cancellation_handles.lock();
-                    // Background tasks replace the dispatch token before they are queued.
-                    if handles
-                        .get(&request_id_for_cancel)
-                        .is_some_and(|handle| handle.ptr_eq(&request_cancellation))
-                    {
-                        handles.remove(&request_id_for_cancel);
-                    }
                 }
                 ide_transaction_manager.save(transaction, telemetry_event);
             }
@@ -3324,6 +3278,7 @@ impl Server {
             .and_then(|workspace| workspace.configuration)
             == Some(true);
         let s = Self {
+            pending_requests: PendingRequests::new(connection.sender.clone()),
             connection: ServerConnection(connection),
             lsp_queue,
             recheck_queue: HeavyTaskQueue::new(QueueName::RecheckQueue),
@@ -3347,7 +3302,6 @@ impl Server {
             unsaved_file_tracker: UnsavedFileTracker::new(),
             indexed_configs: Mutex::new(HashSet::new()),
             indexed_workspaces: Mutex::new(HashSet::new()),
-            cancellation_handles: Mutex::new(HashMap::new()),
             lsp_thread_pool: ThreadPool::new(ThreadCount::NumThreads(
                 NonZeroUsize::new(8).unwrap(),
             )),
@@ -3475,10 +3429,6 @@ impl Server {
         self.find_reference_queue.stop();
         self.code_lens_queue.stop();
         self.sourcedb_queue.stop();
-    }
-
-    fn send_response(&self, x: Response) {
-        self.connection.send(Message::Response(x))
     }
 
     fn send_request<T>(&self, params: T::Params) -> RequestId
@@ -4118,9 +4068,7 @@ impl Server {
         // Commit will be blocked until there are no ongoing reads.
         // If we have some long running read jobs that can be cancelled, we should cancel them
         // to unblock committing transactions.
-        for (_, cancellation_handle) in server.cancellation_handles.lock().drain() {
-            cancellation_handle.cancel();
-        }
+        server.pending_requests.cancel_work();
 
         // We have to run, not just commit, to process updates.
         transaction.as_mut().run(&[], Require::Everything, None);
@@ -5398,18 +5346,21 @@ impl Server {
 
     fn async_go_to_implementations<'a>(
         &'a self,
-        request_id: RequestId,
+        responder: Responder,
         transaction: &Transaction<'a>,
         params: ImplementationParams,
         activity_key: Option<ActivityKey>,
-    ) -> Result<(), EmptyResponseReason> {
+    ) -> Result<(), (EmptyResponseReason, Responder)> {
         let uri = &params.text_document_position_params.text_document.uri;
         let handle =
-            self.make_handle_if_enabled(uri, Some(ImplementationRequest::METHOD.as_str()))?;
+            match self.make_handle_if_enabled(uri, Some(ImplementationRequest::METHOD.as_str())) {
+                Ok(handle) => handle,
+                Err(error) => return Err((error.into(), responder)),
+            };
         let path_remapper = self.path_remapper.clone();
         let open_notebooks = self.snapshot_open_notebooks();
         self.async_find_from_definition_helper(
-            request_id,
+            responder,
             transaction,
             handle,
             uri,
@@ -5935,7 +5886,7 @@ impl Server {
     /// type `V` that will be sent to the LSP client.
     fn async_find_from_definition_helper<'a, T: Send + 'static, V: serde::Serialize>(
         &'a self,
-        request_id: RequestId,
+        responder: Responder,
         transaction: &Transaction<'a>,
         handle: Handle,
         uri: &Uri,
@@ -5954,9 +5905,9 @@ impl Server {
         + Sync
         + 'static,
         transform_result: impl FnOnce(T) -> V + Send + Sync + 'static,
-    ) -> Result<(), EmptyResponseReason> {
+    ) -> Result<(), (EmptyResponseReason, Responder)> {
         let Some(info) = transaction.get_module_info(&handle) else {
-            return Err(EmptyResponseReason::ModuleInfoNotFound);
+            return Err((EmptyResponseReason::ModuleInfoNotFound, responder));
         };
         let position = self.from_lsp_position(uri, &info, position);
         let definition = match transaction.find_definition(&handle, position, find_preference) {
@@ -5965,14 +5916,10 @@ impl Server {
                 defs.into_vec().swap_remove(0)
             }
             Err(reason) => {
-                return Err(reason);
+                return Err((reason, responder));
             }
         };
-        // The queued token remains registered until the worker installs its transaction token.
-        let queued_cancellation = CancellationHandle::default();
-        self.cancellation_handles
-            .lock()
-            .insert(request_id.clone(), queued_cancellation.dupe());
+        let request_id = responder.id().clone();
         let uri_for_telemetry = uri.clone();
         let (queue, kind, source_version) = match task_kind {
             ReferenceTaskKind::Interactive => (
@@ -5997,15 +5944,12 @@ impl Server {
                 let mut transaction = server.state.cancellable_transaction();
                 let cancellation = transaction.get_cancellation_handle();
                 let result = (|| {
-                    {
-                        let mut handles = server.cancellation_handles.lock();
-                        if queued_cancellation.is_cancelled() {
-                            return Err(RequestError::Cancelled);
-                        }
-                        handles.insert(request_id.clone(), cancellation.dupe());
+                    responder.attach_cancellation(cancellation.dupe());
+                    if cancellation.is_cancelled() {
+                        return Err(RequestError::Cancelled);
                     }
                     if let Some(active) = lens_request.as_mut() {
-                        **active = Some(request_id.clone());
+                        **active = Some(cancellation.dupe());
                     }
                     drop(lens_request);
                     if source_version
@@ -6033,32 +5977,31 @@ impl Server {
                 if source_version.is_some() {
                     *server.reference_code_lens_request.lock() = None;
                 }
-                server.cancellation_handles.lock().remove(&request_id);
                 match result {
                     Ok(results) => {
-                        server.connection.send(Message::Response(new_response(
+                        responder.send(new_response(
                             request_id,
                             Ok(Some(transform_result(results))),
-                        )));
+                        ));
                     }
                     Err(RequestError::Cancelled) => {
                         telemetry_event.cancel_reason = Some(TelemetryCancelReason::Interrupted);
                         let message = format!("Request {request_id} is canceled");
                         info!("{message}");
-                        server.connection.send(Message::Response(Response::new_err(
+                        responder.send(Response::new_err(
                             request_id,
                             ErrorCode::RequestCanceled as i32,
                             message,
-                        )));
+                        ));
                     }
                     Err(RequestError::Internal(detail)) => {
                         let message = format!("Request {request_id} failed: {detail}");
-                        tracing::warn!("{message}");
-                        server.connection.send(Message::Response(Response::new_err(
+                        warn!("{message}");
+                        responder.send(Response::new_err(
                             request_id,
                             ErrorCode::InternalError as i32,
                             message,
-                        )));
+                        ));
                     }
                 }
             }),
@@ -6074,9 +6017,9 @@ impl Server {
         transaction: &Transaction<'a>,
         request: FindReferencesRequest,
         map_result: impl FnOnce(Vec<(Uri, Vec<Range>)>) -> V + Send + Sync + 'static,
-    ) -> Result<(), EmptyResponseReason> {
+    ) -> Result<(), (EmptyResponseReason, Responder)> {
         let FindReferencesRequest {
-            request_id,
+            responder,
             handle,
             uri,
             position,
@@ -6091,7 +6034,7 @@ impl Server {
         let open_notebooks = self.snapshot_open_notebooks();
 
         self.async_find_from_definition_helper(
-            request_id,
+            responder,
             transaction,
             handle,
             &uri,
@@ -6184,17 +6127,21 @@ impl Server {
 
     fn references<'a>(
         &'a self,
-        request_id: RequestId,
+        responder: Responder,
         transaction: &Transaction<'a>,
         params: ReferenceParams,
         activity_key: Option<ActivityKey>,
-    ) -> Result<(), EmptyResponseReason> {
+    ) -> Result<(), (EmptyResponseReason, Responder)> {
         let uri = &params.text_document_position_params.text_document.uri;
-        let handle = self.make_handle_if_enabled(uri, Some(ReferencesRequest::METHOD.as_str()))?;
+        let handle =
+            match self.make_handle_if_enabled(uri, Some(ReferencesRequest::METHOD.as_str())) {
+                Ok(handle) => handle,
+                Err(error) => return Err((error.into(), responder)),
+            };
         self.async_find_references_helper(
             transaction,
             FindReferencesRequest {
-                request_id,
+                responder,
                 handle,
                 uri: uri.clone(),
                 position: params.text_document_position_params.position,
@@ -6227,18 +6174,21 @@ impl Server {
 
     fn rename<'a>(
         &'a self,
-        request_id: RequestId,
+        responder: Responder,
         transaction: &Transaction<'a>,
         params: RenameParams,
         activity_key: Option<ActivityKey>,
-    ) -> Result<(), EmptyResponseReason> {
+    ) -> Result<(), (EmptyResponseReason, Responder)> {
         let uri = &params.text_document_position_params.text_document.uri;
-        let handle = self.make_handle_if_enabled(uri, Some(RenameRequest::METHOD.as_str()))?;
+        let handle = match self.make_handle_if_enabled(uri, Some(RenameRequest::METHOD.as_str())) {
+            Ok(handle) => handle,
+            Err(error) => return Err((error.into(), responder)),
+        };
         let new_name = params.new_name.clone();
         self.async_find_references_helper(
             transaction,
             FindReferencesRequest {
-                request_id,
+                responder,
                 handle,
                 uri: uri.clone(),
                 position: params.text_document_position_params.position,
@@ -6475,34 +6425,31 @@ impl Server {
     /// Queues one cancellable search for all method lenses in a document.
     fn async_override_code_lens(
         &self,
-        request_id: RequestId,
+        responder: Responder,
         params: OverrideCodeLensParams,
         activity_key: Option<ActivityKey>,
-    ) -> Result<(), EmptyResponseReason> {
+    ) -> Result<(), (EmptyResponseReason, Responder)> {
         let uri = &params.text_document.text_document_identifier.uri;
-        let handle = self.make_handle_if_enabled(uri, Some(CodeLensRequest::METHOD.as_str()))?;
+        let handle = match self.make_handle_if_enabled(uri, Some(CodeLensRequest::METHOD.as_str()))
+        {
+            Ok(handle) => handle,
+            Err(error) => return Err((error.into(), responder)),
+        };
         if params.refresh_support {
             self.override_code_lens_refresh_support
                 .store(true, Ordering::Relaxed);
         }
-        // Register before enqueueing so cancellation also stops work waiting in the queue.
-        let queued_cancellation = CancellationHandle::default();
-        self.cancellation_handles
-            .lock()
-            .insert(request_id.clone(), queued_cancellation.clone());
+        let request_id = responder.id().clone();
         self.find_reference_queue.queue_task(
             TelemetryEventKind::FindFromDefinition,
             Box::new(move |server, _, telemetry_event| {
                 telemetry_event.set_activity_key(activity_key);
                 let mut transaction = server.state.cancellable_transaction();
+                let cancellation = transaction.get_cancellation_handle();
                 let result = (|| {
-                    {
-                        // Replace the queued token atomically with the running transaction token.
-                        let mut handles = server.cancellation_handles.lock();
-                        if queued_cancellation.is_cancelled() {
-                            return Err(Cancelled);
-                        }
-                        handles.insert(request_id.clone(), transaction.get_cancellation_handle());
+                    responder.attach_cancellation(cancellation.dupe());
+                    if cancellation.is_cancelled() {
+                        return Err(Cancelled);
                     }
                     if server
                         .text_document_version(&params.text_document.text_document_identifier.uri)
@@ -6614,7 +6561,6 @@ impl Server {
                         })
                         .collect::<Vec<_>>())
                 })();
-                server.cancellation_handles.lock().remove(&request_id);
                 let response = match result {
                     Ok(targets) => new_response(request_id, Ok(targets)),
                     Err(Cancelled) => {
@@ -6627,7 +6573,7 @@ impl Server {
                         )
                     }
                 };
-                server.connection.send(Message::Response(response));
+                responder.send(response);
             }),
         );
         Ok(())
@@ -7360,24 +7306,27 @@ impl Server {
     /// and Glean external search in parallel.
     fn async_call_hierarchy_incoming_calls<'a>(
         &'a self,
-        request_id: RequestId,
+        responder: Responder,
         transaction: &Transaction<'a>,
         params: lsp_types::CallHierarchyIncomingCallsParams,
         activity_key: Option<ActivityKey>,
-    ) -> Result<(), EmptyResponseReason> {
+    ) -> Result<(), (EmptyResponseReason, Responder)> {
         let uri = params.item.uri.clone();
 
-        let handle = self.make_handle_if_enabled(
+        let handle = match self.make_handle_if_enabled(
             &uri,
             Some(CallHierarchyIncomingCallsRequest::METHOD.as_str()),
-        )?;
+        ) {
+            Ok(handle) => handle,
+            Err(error) => return Err((error.into(), responder)),
+        };
 
         let path_remapper = self.path_remapper.clone();
         let external_references = self.external_references.clone();
         let source_uri = uri.clone();
 
         self.async_find_from_definition_helper(
-            request_id,
+            responder,
             transaction,
             handle,
             &uri,
@@ -7452,24 +7401,27 @@ impl Server {
     /// while searching for callees across potentially many files.
     fn async_call_hierarchy_outgoing_calls<'a>(
         &'a self,
-        request_id: RequestId,
+        responder: Responder,
         transaction: &Transaction<'a>,
         params: lsp_types::CallHierarchyOutgoingCallsParams,
         activity_key: Option<ActivityKey>,
-    ) -> Result<(), EmptyResponseReason> {
+    ) -> Result<(), (EmptyResponseReason, Responder)> {
         let uri = params.item.uri.clone();
 
-        let handle = self.make_handle_if_enabled(
+        let handle = match self.make_handle_if_enabled(
             &uri,
             Some(CallHierarchyOutgoingCallsRequest::METHOD.as_str()),
-        )?;
+        ) {
+            Ok(handle) => handle,
+            Err(error) => return Err((error.into(), responder)),
+        };
 
         let path_remapper = self.path_remapper.clone();
 
         // The CallHierarchyItem we receive is already at the definition position
         // (thanks to prepare_call_hierarchy doing the go-to-definition step).
         self.async_find_from_definition_helper(
-            request_id,
+            responder,
             transaction,
             handle.dupe(),
             &uri,
@@ -7699,14 +7651,18 @@ impl Server {
 
     fn async_type_hierarchy_supertypes<'a>(
         &'a self,
-        request_id: RequestId,
+        responder: Responder,
         transaction: &Transaction<'a>,
         params: lsp_types::TypeHierarchySupertypesParams,
         activity_key: Option<ActivityKey>,
-    ) -> Result<(), EmptyResponseReason> {
+    ) -> Result<(), (EmptyResponseReason, Responder)> {
         let uri = params.item.uri.clone();
-        let handle = self
-            .make_handle_if_enabled(&uri, Some(TypeHierarchySupertypesRequest::METHOD.as_str()))?;
+        let handle = match self
+            .make_handle_if_enabled(&uri, Some(TypeHierarchySupertypesRequest::METHOD.as_str()))
+        {
+            Ok(handle) => handle,
+            Err(error) => return Err((error.into(), responder)),
+        };
 
         let path_remapper = self.path_remapper.clone();
         let type_hierarchy_item_from_class_type =
@@ -7728,7 +7684,7 @@ impl Server {
             };
 
         self.async_find_from_definition_helper(
-            request_id,
+            responder,
             transaction,
             handle,
             &uri,
@@ -7776,18 +7732,22 @@ impl Server {
 
     fn async_type_hierarchy_subtypes<'a>(
         &'a self,
-        request_id: RequestId,
+        responder: Responder,
         transaction: &Transaction<'a>,
         params: lsp_types::TypeHierarchySubtypesParams,
         activity_key: Option<ActivityKey>,
-    ) -> Result<(), EmptyResponseReason> {
+    ) -> Result<(), (EmptyResponseReason, Responder)> {
         let uri = params.item.uri.clone();
-        let handle =
-            self.make_handle_if_enabled(&uri, Some(TypeHierarchySubtypesRequest::METHOD.as_str()))?;
+        let handle = match self
+            .make_handle_if_enabled(&uri, Some(TypeHierarchySubtypesRequest::METHOD.as_str()))
+        {
+            Ok(handle) => handle,
+            Err(error) => return Err((error.into(), responder)),
+        };
 
         let path_remapper = self.path_remapper.clone();
         self.async_find_from_definition_helper(
-            request_id,
+            responder,
             transaction,
             handle,
             &uri,
@@ -7905,6 +7865,10 @@ impl TspInterface for Server {
         &self.connection.0.sender
     }
 
+    fn pending_requests(&self) -> &Arc<PendingRequests> {
+        &self.pending_requests
+    }
+
     fn lsp_queue(&self) -> &LspQueue {
         &self.lsp_queue
     }
@@ -7932,7 +7896,6 @@ impl TspInterface for Server {
     fn process_event<'a>(
         &'a self,
         ide_transaction_manager: &mut TransactionManager<'a>,
-        canceled_requests: &mut HashSet<RequestId>,
         telemetry: &'a dyn Telemetry,
         telemetry_event: &mut TelemetryEvent,
         subsequent_mutation: bool,
@@ -7940,7 +7903,6 @@ impl TspInterface for Server {
     ) -> anyhow::Result<ProcessEvent> {
         self.process_event(
             ide_transaction_manager,
-            canceled_requests,
             telemetry,
             telemetry_event,
             subsequent_mutation,

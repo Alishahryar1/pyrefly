@@ -5,7 +5,6 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::collections::HashSet;
 use std::time::Instant;
 
 use lsp_server::RequestId;
@@ -28,7 +27,6 @@ pub(crate) fn run(
     initial_configuration_request: Option<(RequestId, Instant)>,
 ) {
     let mut ide_transaction_manager = TransactionManager::default();
-    let mut canceled_requests = HashSet::new();
     // Start at 1 because task_id 0 is used by the startup event below.
     let mut next_task_id = 1_usize;
     TelemetryEvent::new_task(
@@ -55,7 +53,6 @@ pub(crate) fn run(
         let event_description = event.describe();
         let result = server.process_event(
             &mut ide_transaction_manager,
-            &mut canceled_requests,
             telemetry,
             &mut event_telemetry,
             subsequent_mutation,

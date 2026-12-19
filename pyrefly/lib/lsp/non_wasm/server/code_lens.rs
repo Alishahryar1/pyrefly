@@ -23,11 +23,13 @@ use lsp_types::CodeLensRequest;
 use lsp_types::Command;
 use lsp_types::Request as _;
 use lsp_types::Uri;
+use pyrefly_util::task_heap::CancellationHandle;
 use pyrefly_util::telemetry::ActivityKey;
 use pyrefly_util::telemetry::EmptyResponseReason;
 
 use crate::commands::lsp::IndexingMode;
 use crate::lsp::non_wasm::lsp::new_response;
+use crate::lsp::non_wasm::pending_requests::Responder;
 use crate::lsp::non_wasm::protocol::Response;
 use crate::lsp::non_wasm::server::FindReferencesRequest;
 use crate::lsp::non_wasm::server::ReferenceTaskKind;
@@ -98,11 +100,9 @@ impl CodeLensError {
 impl Server {
     /// Cancel the active lens and prevent new lens readers until the guard is dropped.
     /// The single-consumer lens queue needs only one active request slot.
-    pub(super) fn pause_reference_code_lenses(&self) -> MutexGuard<'_, Option<RequestId>> {
+    pub(super) fn pause_reference_code_lenses(&self) -> MutexGuard<'_, Option<CancellationHandle>> {
         let active = self.reference_code_lens_request.lock();
-        if let Some(id) = active.as_ref()
-            && let Some(cancellation) = self.cancellation_handles.lock().get(id)
-        {
+        if let Some(cancellation) = active.as_ref() {
             cancellation.cancel();
         }
         active
@@ -169,31 +169,38 @@ impl Server {
     /// Resolve one reference lens using the same search as Find References.
     pub(super) fn resolve_code_lens<'a>(
         &'a self,
-        request_id: RequestId,
+        responder: Responder,
         transaction: &Transaction<'a>,
         lens: &CodeLens,
         activity_key: Option<ActivityKey>,
-    ) -> Result<(), CodeLensError> {
-        let data = reference_count::resolve_data(lens)?;
-        if self.open_notebook_cells.read().contains_key(&data.uri) {
-            return Err(EmptyResponseReason::NotebookNotSupported.into());
-        }
-        if !self.references_code_lens_enabled(&data.uri) {
-            return Err(EmptyResponseReason::MethodDisabled.into());
-        }
-        if self.text_document_version(&data.uri) != data.version {
-            return Err(CodeLensError::ContentModified);
-        }
-        let handle = self
-            .make_handle_if_enabled(&data.uri, Some(CodeLensRequest::METHOD.as_str()))
-            .map_err(EmptyResponseReason::from)?;
+    ) -> Result<(), (CodeLensError, Responder)> {
+        let checked = (|| -> Result<_, CodeLensError> {
+            let data = reference_count::resolve_data(lens)?;
+            if self.open_notebook_cells.read().contains_key(&data.uri) {
+                return Err(EmptyResponseReason::NotebookNotSupported.into());
+            }
+            if !self.references_code_lens_enabled(&data.uri) {
+                return Err(EmptyResponseReason::MethodDisabled.into());
+            }
+            if self.text_document_version(&data.uri) != data.version {
+                return Err(CodeLensError::ContentModified);
+            }
+            let handle = self
+                .make_handle_if_enabled(&data.uri, Some(CodeLensRequest::METHOD.as_str()))
+                .map_err(EmptyResponseReason::from)?;
+            Ok((data, handle))
+        })();
+        let (data, handle) = match checked {
+            Ok(checked) => checked,
+            Err(error) => return Err((error, responder)),
+        };
         let notebook_cells: HashSet<_> = self.open_notebook_cells.read().keys().cloned().collect();
         let lens = lens.clone();
         let source_uri = data.uri.clone();
         self.async_find_references_helper(
             transaction,
             FindReferencesRequest {
-                request_id,
+                responder,
                 handle,
                 uri: data.uri,
                 position: lens.range.start,
@@ -210,7 +217,7 @@ impl Server {
             move |results| {
                 reference_count::resolve_code_lens(lens, &source_uri, results, &notebook_cells)
             },
-        )?;
-        Ok(())
+        )
+        .map_err(|(reason, responder)| (reason.into(), responder))
     }
 }

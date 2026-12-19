@@ -6,7 +6,6 @@
  */
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::mem;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -52,11 +51,12 @@ use crate::lsp::non_wasm::connection::MessageReader;
 use crate::lsp::non_wasm::initial_configuration::InitialConfigurationEvents;
 use crate::lsp::non_wasm::lsp::as_notification;
 use crate::lsp::non_wasm::lsp::new_response;
+use crate::lsp::non_wasm::pending_requests::PendingRequests;
+use crate::lsp::non_wasm::pending_requests::Responder;
 use crate::lsp::non_wasm::protocol::Message;
 use crate::lsp::non_wasm::protocol::Notification;
 use crate::lsp::non_wasm::protocol::Request;
 use crate::lsp::non_wasm::protocol::Response;
-use crate::lsp::non_wasm::queue::CanceledRequests;
 use crate::lsp::non_wasm::queue::LspEvent;
 use crate::lsp::non_wasm::queue::QueuedEvent;
 use crate::lsp::non_wasm::server::ProcessEvent;
@@ -213,36 +213,32 @@ impl<T: TspInterface> TspServer<T> {
 
 /// A single JSON-RPC connection to the TSP server.
 ///
-/// Each connection has its own response channel but shares the underlying
-/// `TspServer` core with all other connections.
+/// Each connection has its own unanswered requests and response channel but
+/// shares the underlying `TspServer` core with all other connections.
 struct TspConnection<T: TspInterface> {
     server: Arc<TspServer<T>>,
-    response_sender: crossbeam_channel::Sender<Message>,
-    canceled_requests: Arc<CanceledRequests>,
+    pending_requests: Arc<PendingRequests>,
 }
 
 impl<T: TspInterface> TspConnection<T> {
     fn new(server: Arc<TspServer<T>>, response_sender: crossbeam_channel::Sender<Message>) -> Self {
         Self {
             server,
-            response_sender,
-            canceled_requests: Arc::default(),
+            pending_requests: PendingRequests::new(response_sender),
         }
     }
 }
 
 /// Where one request's response is written.
 ///
-/// A handler is handed the reply channel of the connection that asked, so it
-/// cannot answer a different client, and the server itself owns no channel to
-/// answer through.
-pub(crate) struct Reply<'a>(pub(crate) &'a crossbeam_channel::Sender<Message>);
+/// A handler is handed the responder of the request, which answers on the
+/// connection that asked, so it cannot answer a different client, and the
+/// server itself owns no channel to answer through.
+pub(crate) struct Reply<'a>(pub(crate) &'a Responder);
 
 impl Reply<'_> {
     fn send(&self, response: Response) {
-        if let Err(error) = self.0.send(Message::Response(response)) {
-            warn!("Failed to send TSP response: {error}");
-        }
+        self.0.send(response);
     }
 
     /// Send a successful JSON-RPC response for `id` with `result`.
@@ -438,13 +434,9 @@ impl<T: TspInterface> TspServer<T> {
     /// Process a single event.
     fn process_event<'a>(
         self: &'a Arc<Self>,
-        // The channel of the connection that sent this event.
-        reply: Reply,
-        // The main connection, where broadcasts and connection management go
-        // regardless of who asked.
-        main_reply: Reply,
+        // The main connection, where broadcasts go regardless of who asked.
+        main_sender: &crossbeam_channel::Sender<Message>,
         ide_transaction_manager: &mut TransactionManager<'a>,
-        canceled_requests: &mut HashSet<RequestId>,
         telemetry: &'a impl Telemetry,
         telemetry_event: &mut TelemetryEvent,
         subsequent_mutation: bool,
@@ -452,37 +444,22 @@ impl<T: TspInterface> TspServer<T> {
     ) -> anyhow::Result<ProcessEvent> {
         // For TSP requests, handle them specially
         let tsp_request = match event.event() {
-            LspEvent::LspRequest(request) | LspEvent::TspExtraRequest { request, .. } => {
-                Some((request, parse_tsp_request(request)))
+            LspEvent::LspRequest(request, responder)
+            | LspEvent::TspExtraRequest { request, responder } => {
+                Some((request, Reply(responder), parse_tsp_request(request)))
             }
             _ => None,
         };
-        let result = if let Some((request, parsed)) = tsp_request
+        let result = if let Some((request, reply, parsed)) = tsp_request
             && (parsed.is_some()
                 || request.method == TYPE_FACTS_METHOD
                 || is_semantic_tokens_request(request)
                 || matches!(event.event(), LspEvent::TspExtraRequest { .. }))
         {
-            // The main loop records the cancellations from the main connection, and each
-            // extra connection records its own.
-            let canceled = match event.event() {
-                LspEvent::LspRequest(_) => canceled_requests.remove(&request.id),
-                LspEvent::TspExtraRequest {
-                    canceled_requests, ..
-                } => canceled_requests.remove(&request.id),
-                _ => unreachable!("only requests reach this branch"),
-            };
-            if canceled {
+            // The connection's reader thread answered the cancellation when it arrived.
+            if !reply.0.is_pending() {
                 telemetry_event.request_id = Some(request.id.to_string());
                 telemetry_event.cancel_reason = Some(TelemetryCancelReason::Client);
-                reply.send(Response::new_err(
-                    request.id.clone(),
-                    ErrorCode::RequestCanceled as i32,
-                    format!(
-                        "Request {} ({}) is canceled due to explicit cancellation",
-                        request.method, request.id
-                    ),
-                ));
                 return Ok(ProcessEvent::Continue);
             }
             if request.method == TYPE_FACTS_METHOD {
@@ -538,7 +515,6 @@ impl<T: TspInterface> TspServer<T> {
             );
             let result = self.inner.process_event(
                 ide_transaction_manager,
-                canceled_requests,
                 telemetry,
                 telemetry_event,
                 subsequent_mutation,
@@ -555,7 +531,7 @@ impl<T: TspInterface> TspServer<T> {
             .announced_snapshot
             .swap(new_snapshot, Ordering::Relaxed);
         if new_snapshot != old_snapshot {
-            self.broadcast_snapshot_changed(main_reply.0, old_snapshot, new_snapshot);
+            self.broadcast_snapshot_changed(main_sender, old_snapshot, new_snapshot);
         }
         Ok(result)
     }
@@ -732,9 +708,16 @@ impl<T: TspInterface> TspExtraConnection<T> {
 
                         match message {
                             Message::Request(request) => {
+                                // `None` means another unanswered request has this ID; the registry has
+                                // already answered this one with an error.
+                                let Some(responder) =
+                                    self.pending_requests.register(request.id.clone())
+                                else {
+                                    continue;
+                                };
                                 match parse_tsp_request(&request) {
                                     Some(TSPRequests::ConnectionRequest { .. }) => {
-                                        Reply(&self.response_sender).err(
+                                        Reply(&responder).err(
                                             request.id,
                                             ResponseError {
                                                 code: ErrorCode::InvalidRequest as i32,
@@ -746,19 +729,15 @@ impl<T: TspInterface> TspExtraConnection<T> {
                                             },
                                         );
                                     }
-                                    // Everything else joins the main queue,
-                                    // stamped with this connection's channel so
-                                    // the loop answers the right client.
+                                    // Everything else joins the main queue with a
+                                    // responder for this connection, so the loop
+                                    // answers the right client.
                                     _ => {
                                         if self
                                             .server
                                             .inner
                                             .lsp_queue()
-                                            .send(LspEvent::TspExtraRequest {
-                                                request,
-                                                response_sender: self.response_sender.clone(),
-                                                canceled_requests: self.canceled_requests.clone(),
-                                            })
+                                            .send(LspEvent::TspExtraRequest { request, responder })
                                             .is_err()
                                         {
                                             break;
@@ -770,7 +749,7 @@ impl<T: TspInterface> TspExtraConnection<T> {
                                 if let Some(Ok(params)) =
                                     as_notification::<CancelNotification>(&notification)
                                 {
-                                    self.canceled_requests.insert(match params.id {
+                                    self.pending_requests.cancel(&match params.id {
                                         Id::Int(id) => RequestId::from(id),
                                         Id::String(id) => RequestId::from(id),
                                     });
@@ -849,7 +828,6 @@ pub(crate) fn tsp_loop(
         });
 
         let mut ide_transaction_manager = TransactionManager::default();
-        let mut canceled_requests = HashSet::new();
         let mut next_task_id = 0_usize;
 
         let mut events = InitialConfigurationEvents::new(
@@ -869,19 +847,9 @@ pub(crate) fn tsp_loop(
             );
             let event_description = event.describe();
 
-            // Answer on the channel of whichever connection sent this request.
-            let reply_sender = match event.event() {
-                LspEvent::TspExtraRequest {
-                    response_sender, ..
-                } => response_sender.clone(),
-                _ => main_sender.clone(),
-            };
-
             let result = server.process_event(
-                Reply(&reply_sender),
-                Reply(&main_sender),
+                &main_sender,
                 &mut ide_transaction_manager,
-                &mut canceled_requests,
                 telemetry,
                 &mut event_telemetry,
                 subsequent_mutation,
@@ -1062,7 +1030,6 @@ mod extra_connection_tests {
         let socket = temp_dir.path().join("extra.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let ((connection, _reader), _client) = Connection::memory();
-        let main_sender = connection.sender.clone();
         let (lsp_server, _) = Server::new(
             connection,
             LspQueue::new(),
@@ -1146,14 +1113,18 @@ mod extra_connection_tests {
         )
         .unwrap();
         while read_response(&mut reader, &mut responses) != Some(marker.clone()) {}
+        assert!(
+            responses.contains(&(cancelled.clone(), Some(ErrorCode::RequestCanceled as i32))),
+            "the cancellation should be answered when it arrives"
+        );
 
-        let LspEvent::TspExtraRequest {
-            response_sender, ..
-        } = waiting.event()
-        else {
+        let LspEvent::TspExtraRequest { responder, .. } = waiting.event() else {
             panic!("expected the request from the extra connection");
         };
-        let response_sender = response_sender.clone();
+        assert!(
+            !responder.is_pending(),
+            "the main loop should see that the request is answered"
+        );
         let (mut telemetry_event, _) = TelemetryEvent::new_dequeued(
             TelemetryEventKind::LspEvent(waiting.describe()),
             waiting.enqueued_at(),
@@ -1163,10 +1134,8 @@ mod extra_connection_tests {
         );
         server
             .process_event(
-                Reply(&response_sender),
-                Reply(&main_sender),
+                server.inner.sender(),
                 &mut TransactionManager::default(),
-                &mut HashSet::new(),
                 &NoTelemetry,
                 &mut telemetry_event,
                 false,
@@ -1179,7 +1148,6 @@ mod extra_connection_tests {
             "the main loop should skip the cancelled request"
         );
         // Both ends must let go of the socket before reading finds its end.
-        drop(response_sender);
         server.close_extra_connections();
         stream.shutdown(Shutdown::Write).unwrap();
         while read_response(&mut reader, &mut responses).is_some() {}

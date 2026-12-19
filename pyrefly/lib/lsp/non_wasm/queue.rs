@@ -5,8 +5,6 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -18,7 +16,6 @@ use crossbeam_channel::Select;
 use crossbeam_channel::SendError;
 use crossbeam_channel::Sender;
 use crossbeam_channel::TryRecvError;
-use lsp_server::RequestId;
 use lsp_types::DidChangeConfigurationParams;
 use lsp_types::DidChangeTextDocumentParams;
 use lsp_types::DidChangeWorkspaceFoldersParams;
@@ -33,7 +30,7 @@ use pyrefly_util::telemetry::TelemetryEventKind;
 use tracing::debug;
 use tracing::info;
 
-use crate::lsp::non_wasm::protocol::Message;
+use crate::lsp::non_wasm::pending_requests::Responder;
 use crate::lsp::non_wasm::protocol::Request;
 use crate::lsp::non_wasm::protocol::Response;
 use crate::lsp::non_wasm::server::Server;
@@ -48,9 +45,6 @@ pub(crate) enum LspEvent {
     /// based on the latest `State`. The included config files are configs whose find
     /// caches should be invalidated. on the next run.
     RecheckFinished,
-    /// Inform the server that a request is cancelled.
-    /// Server should know about this ASAP to avoid wasting time on cancelled requests.
-    CancelRequest(RequestId),
     /// Confirm that initial configuration-derived state has committed.
     InitialWorkspaceConfigurationApplied,
     /// Report that every event held for the initial settings has been processed.
@@ -71,32 +65,21 @@ pub(crate) enum LspEvent {
     /// `server.invalidated_configs`), and that a new type check must occur.
     InvalidateConfigFind,
     LspResponse(Response),
-    LspRequest(Request),
+    /// A request from the main connection, with the right to answer it. The right is
+    /// created when the request arrives, not when it is handled, so that the reader
+    /// thread can answer a cancellation before the main loop sees the request. It
+    /// travels with the request rather than being looked up by ID when the request is
+    /// handled, because a client may reuse the ID once a cancellation has answered it
+    /// (see `pending_requests`).
+    LspRequest(Request, Responder),
     /// A request from an extra TSP connection. It shares the main connection's
-    /// queue so every TSP request is served by one loop, and carries the
-    /// channel its response goes back on and the cancellations its connection
-    /// has received.
+    /// queue so every TSP request is served by one loop, and its responder answers
+    /// on the extra connection.
     TspExtraRequest {
         request: Request,
-        response_sender: Sender<Message>,
-        canceled_requests: Arc<CanceledRequests>,
+        responder: Responder,
     },
     Exit,
-}
-
-/// The IDs of the requests whose cancellation a connection has received.
-#[derive(Default)]
-pub(crate) struct CanceledRequests(Mutex<HashSet<RequestId>>);
-
-impl CanceledRequests {
-    pub(crate) fn insert(&self, id: RequestId) {
-        self.0.lock().insert(id);
-    }
-
-    /// Return whether the request was cancelled, and forget its cancellation.
-    pub(crate) fn remove(&self, id: &RequestId) -> bool {
-        self.0.lock().remove(id)
-    }
 }
 
 /// An LSP event with the identity and enqueue time from its first queue entry.
@@ -145,7 +128,6 @@ impl LspEvent {
     pub(crate) fn describe(&self) -> String {
         match self {
             Self::RecheckFinished => "RecheckFinished".to_owned(),
-            Self::CancelRequest(_) => "CancelRequest".to_owned(),
             Self::InitialWorkspaceConfigurationApplied => {
                 "InitialWorkspaceConfigurationApplied".to_owned()
             }
@@ -165,7 +147,7 @@ impl LspEvent {
             Self::DidChangeNotebookDocument(_) => "DidChangeNotebookDocument".to_owned(),
             Self::DidSaveNotebookDocument(_) => "DidSaveNotebookDocument".to_owned(),
             Self::LspResponse(_) => "LspResponse".to_owned(),
-            Self::LspRequest(request) => format!("LspRequest({})", request.method,),
+            Self::LspRequest(request, _) => format!("LspRequest({})", request.method,),
             Self::TspExtraRequest { request, .. } => {
                 format!("TspExtraRequest({})", request.method)
             }
@@ -200,7 +182,6 @@ impl LspEvent {
     fn kind(&self) -> LspEventKind {
         match self {
             Self::RecheckFinished
-            | Self::CancelRequest(_)
             | Self::InitialWorkspaceConfigurationApplied
             | Self::InitialWorkspaceConfigurationDrained => LspEventKind::Priority,
             Self::DidOpenTextDocument(_)
@@ -216,7 +197,7 @@ impl LspEvent {
             | Self::DidChangeNotebookDocument(_)
             | Self::InvalidateConfigFind
             | Self::Exit => LspEventKind::Mutation,
-            Self::LspResponse(_) | Self::LspRequest(_) | Self::TspExtraRequest { .. } => {
+            Self::LspResponse(_) | Self::LspRequest(..) | Self::TspExtraRequest { .. } => {
                 LspEventKind::Query
             }
         }
@@ -485,6 +466,7 @@ mod tests {
     use lsp_types::VersionedTextDocumentIdentifier;
 
     use super::*;
+    use crate::lsp::non_wasm::pending_requests::PendingRequests;
 
     fn edit() -> LspEvent {
         LspEvent::DidChangeTextDocument(DidChangeTextDocumentParams {
@@ -505,12 +487,18 @@ mod tests {
     }
 
     fn request() -> LspEvent {
-        LspEvent::LspRequest(Request {
-            id: RequestId::from(1),
-            method: "test/query".to_owned(),
-            params: serde_json::Value::Null,
-            activity_key: None,
-        })
+        let id = RequestId::from(1);
+        let (sender, _) = crossbeam_channel::unbounded();
+        let responder = PendingRequests::new(sender).register(id.clone()).unwrap();
+        LspEvent::LspRequest(
+            Request {
+                id,
+                method: "test/query".to_owned(),
+                params: serde_json::Value::Null,
+                activity_key: None,
+            },
+            responder,
+        )
     }
 
     #[test]
@@ -520,12 +508,12 @@ mod tests {
         let queued = queue.recv().unwrap();
         let enqueued_at = queued.enqueued_at();
         let (id, event, _) = queued.into_parts();
-        let LspEvent::LspRequest(request) = event else {
+        let LspEvent::LspRequest(request, responder) = event else {
             panic!("expected a request");
         };
 
         queue.send_delayed(
-            QueuedEvent::from_parts(id, LspEvent::LspRequest(request), enqueued_at),
+            QueuedEvent::from_parts(id, LspEvent::LspRequest(request, responder), enqueued_at),
             Instant::now(),
         );
         let delivered_enqueue_time = queue.recv().unwrap().enqueued_at();
@@ -557,7 +545,7 @@ mod tests {
                 .recv_until(Some(Instant::now() + Duration::from_secs(60)))
                 .unwrap()
                 .map(QueuedEvent::into_parts),
-            Some((_, LspEvent::LspRequest(_), _))
+            Some((_, LspEvent::LspRequest(..), _))
         ));
     }
 
@@ -584,17 +572,15 @@ mod tests {
     fn test_priority_poll_bypasses_normal_queue() {
         let queue = LspQueue::new();
         queue.send(request()).unwrap();
-        queue
-            .send(LspEvent::CancelRequest(RequestId::from(1)))
-            .unwrap();
+        queue.send(LspEvent::RecheckFinished).unwrap();
 
         let priority = queue.try_recv_priority().unwrap();
         assert!(
-            matches!(priority.event(), LspEvent::CancelRequest(_)),
-            "the priority poll must return cancellation before normal work"
+            matches!(priority.event(), LspEvent::RecheckFinished),
+            "the priority poll must return the priority event before normal work"
         );
         assert!(
-            matches!(queue.recv().unwrap().event(), LspEvent::LspRequest(_)),
+            matches!(queue.recv().unwrap().event(), LspEvent::LspRequest(..)),
             "priority polling must leave the normal event queued"
         );
     }

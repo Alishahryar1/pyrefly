@@ -7,6 +7,7 @@
 
 //! Utilities to deal with LSP details.
 
+use lsp_server::ErrorCode;
 use lsp_server::RequestId;
 use lsp_server::ResponseError;
 use lsp_types::ClientCapabilities;
@@ -32,16 +33,21 @@ where
     }
 }
 
-pub(crate) fn as_request<T>(x: &Request) -> Option<Result<T::Params, serde_json::Error>>
+/// The parameters of `x` if it is a `T` request, or the `InvalidParams` response that
+/// answers it if they do not parse.
+pub(crate) fn as_request<T>(x: &Request) -> Option<Result<T::Params, Response>>
 where
     T: lsp_types::Request,
     T::Params: DeserializeOwned,
 {
     if x.method == T::METHOD.as_str() {
-        match serde_json::from_value(x.params.clone()) {
-            Ok(params) => Some(Ok(params)),
-            Err(err) => Some(Err(err)),
-        }
+        Some(serde_json::from_value(x.params.clone()).map_err(|error| {
+            Response::new_err(
+                x.id.clone(),
+                ErrorCode::InvalidParams as i32,
+                error.to_string(),
+            )
+        }))
     } else {
         None
     }

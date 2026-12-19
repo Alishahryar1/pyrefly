@@ -6,6 +6,7 @@
  */
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -31,6 +32,7 @@ use lsp_types::Uri;
 use pyrefly_lsp_test::IndexingMode;
 use pyrefly_lsp_test::LspArgs;
 use pyrefly_lsp_test::Message;
+use pyrefly_lsp_test::Request;
 use pyrefly_lsp_test::object_model::CellKind;
 use pyrefly_lsp_test::object_model::ExternalProvider;
 use pyrefly_lsp_test::object_model::InitializeSettings;
@@ -1088,6 +1090,215 @@ impl ExternalProvider for BlockingReferences {
     }
 }
 
+/// Blocks each search until the test opens the gate for its qualified name.
+struct GatedReferences {
+    calls: Sender<String>,
+    gates: HashMap<String, Receiver<()>>,
+}
+
+impl ExternalProvider for GatedReferences {
+    fn find_references(
+        &self,
+        qualified_name: &str,
+        _source_uri: &Uri,
+        timeout: Duration,
+        _telemetry: Option<SubTaskTelemetry>,
+    ) -> anyhow::Result<Vec<(Uri, Vec<Range>)>> {
+        self.calls.send(qualified_name.to_owned()).unwrap();
+        if let Some(gate) = self.gates.get(qualified_name) {
+            gate.recv_timeout(timeout)
+                .expect("The test must open the gate for this search");
+        }
+        Ok(Vec::new())
+    }
+
+    fn workspace_symbols(
+        &self,
+        _query: &str,
+        _workspace_uri: &Uri,
+        _timeout: Duration,
+        _telemetry: Option<SubTaskTelemetry>,
+    ) -> anyhow::Result<Vec<SymbolInformation>> {
+        Ok(Vec::new())
+    }
+}
+
+/// A search that ends after its request was cancelled must not unregister the
+/// cancellation of a later request that reuses the ID. The specifications let a client
+/// reuse the ID once the cancellation has answered the first request; no client we know
+/// of does. The later request is a lens, so that it runs on its own queue while the first
+/// search is still running.
+#[test]
+fn test_cancelled_search_keeps_cancellation_of_request_reusing_its_id() {
+    let root = get_test_files_root();
+    let root_path = root.path().join("code_lens_references");
+    let (calls_tx, calls) = crossbeam_channel::unbounded();
+    let (open_run, run_gate) = crossbeam_channel::bounded(1);
+    let (open_greeter, greeter_gate) = crossbeam_channel::bounded(1);
+    let telemetry = TestTelemetry::new();
+    let events = telemetry.subscribe();
+    let mut interaction = LspInteraction::new_with_external_references(
+        LspInteractionArgs {
+            args: LspArgs {
+                indexing_mode: IndexingMode::LazyBlocking,
+                ..LspInteractionArgs::default().args
+            },
+            telemetry: Box::new(telemetry),
+            ..Default::default()
+        },
+        Arc::new(GatedReferences {
+            calls: calls_tx,
+            gates: HashMap::from([
+                ("symbols.run".to_owned(), run_gate),
+                ("symbols.Greeter".to_owned(), greeter_gate),
+            ]),
+        }),
+    );
+    interaction.set_root(root_path.clone());
+    interaction.initialize(InitializeSettings {
+        workspace_folders: Some(vec![("test".to_owned(), Uri::from_file_path(&root_path).unwrap())]),
+        initialization_options: Some(json!({"pyrefly": {"supportsReferencesCodeLens": true, "referencesCodeLens": true}})),
+        ..Default::default()
+    }).unwrap();
+    interaction.client.did_open("symbols.py");
+    interaction.client.did_open("usage.py");
+    let lenses = request_code_lenses(
+        &interaction,
+        Uri::from_file_path(root_path.join("symbols.py")).unwrap(),
+    );
+    let timeout = Duration::from_secs(10);
+    let wait_for_event = |matches: &dyn Fn(&TelemetryEventKind) -> bool| {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let event = events.recv_deadline(deadline).unwrap();
+            if matches(&event.event.kind) {
+                return event;
+            }
+        }
+    };
+
+    let first = interaction.client.references("symbols.py", 4, 5, false);
+    let id = first.id().clone();
+    assert_eq!(calls.recv_timeout(timeout).unwrap(), "symbols.run");
+    interaction.client.cancel_request(&id);
+    first
+        .expect_response_error_code(ErrorCode::RequestCanceled as i32)
+        .unwrap();
+
+    interaction.client.send_message(Message::Request(Request {
+        id: id.clone(),
+        method: "codeLens/resolve".to_owned(),
+        params: json!(lenses[0]),
+        activity_key: None,
+    }));
+    assert_eq!(calls.recv_timeout(timeout).unwrap(), "symbols.Greeter");
+
+    // The first search ends while the lens is running, and then the lens is cancelled.
+    open_run.send(()).unwrap();
+    wait_for_event(&|kind| matches!(kind, TelemetryEventKind::FindFromDefinition));
+    interaction.client.cancel_request(&id);
+    interaction
+        .client
+        .expect_response_error_code(id, ErrorCode::RequestCanceled as i32)
+        .unwrap();
+
+    open_greeter.send(()).unwrap();
+    let lens = wait_for_event(
+        &|kind| matches!(kind, TelemetryEventKind::LspEvent(name) if name == "codeLens/resolve"),
+    );
+    assert_eq!(
+        lens.event.cancel_reason.map(|reason| reason.as_str()),
+        Some("interrupted"),
+        "cancelling the lens must stop its search"
+    );
+    interaction.shutdown().unwrap();
+}
+
+/// A cancellation stops only the work of the request it names. The specifications let
+/// the client reuse the ID as soon as it has the answer to the cancellation; no client we
+/// know of does. A later request that reuses the ID must run to completion.
+#[test]
+fn test_cancellation_does_not_stop_request_reusing_its_id() {
+    let root = get_test_files_root();
+    let root_path = root.path().join("code_lens_references");
+    let (calls_tx, calls) = crossbeam_channel::unbounded();
+    let (open_run, run_gate) = crossbeam_channel::bounded(1);
+    let (open_greeter, greeter_gate) = crossbeam_channel::bounded(1);
+    let telemetry = TestTelemetry::new();
+    let events = telemetry.subscribe();
+    let mut interaction = LspInteraction::new_with_external_references(
+        LspInteractionArgs {
+            args: LspArgs {
+                indexing_mode: IndexingMode::LazyBlocking,
+                ..LspInteractionArgs::default().args
+            },
+            telemetry: Box::new(telemetry),
+            ..Default::default()
+        },
+        Arc::new(GatedReferences {
+            calls: calls_tx,
+            gates: HashMap::from([
+                ("symbols.run".to_owned(), run_gate),
+                ("symbols.Greeter".to_owned(), greeter_gate),
+            ]),
+        }),
+    );
+    interaction.set_root(root_path.clone());
+    interaction.initialize(InitializeSettings {
+        workspace_folders: Some(vec![("test".to_owned(), Uri::from_file_path(&root_path).unwrap())]),
+        initialization_options: Some(json!({"pyrefly": {"supportsReferencesCodeLens": true, "referencesCodeLens": true}})),
+        ..Default::default()
+    }).unwrap();
+    interaction.client.did_open("symbols.py");
+    interaction.client.did_open("usage.py");
+    let lenses = request_code_lenses(
+        &interaction,
+        Uri::from_file_path(root_path.join("symbols.py")).unwrap(),
+    );
+    let timeout = Duration::from_secs(10);
+
+    let first = interaction.client.references("symbols.py", 4, 5, false);
+    let id = first.id().clone();
+    assert_eq!(calls.recv_timeout(timeout).unwrap(), "symbols.run");
+    interaction.client.cancel_request(&id);
+    first
+        .expect_response_error_code(ErrorCode::RequestCanceled as i32)
+        .unwrap();
+
+    interaction.client.send_message(Message::Request(Request {
+        id: id.clone(),
+        method: "codeLens/resolve".to_owned(),
+        params: json!(lenses[0]),
+        activity_key: None,
+    }));
+    assert_eq!(calls.recv_timeout(timeout).unwrap(), "symbols.Greeter");
+    open_run.send(()).unwrap();
+    open_greeter.send(()).unwrap();
+
+    let deadline = Instant::now() + timeout;
+    let lens = loop {
+        let event = events.recv_deadline(deadline).unwrap();
+        if matches!(&event.event.kind, TelemetryEventKind::LspEvent(name) if name == "codeLens/resolve")
+        {
+            break event;
+        }
+    };
+    assert_eq!(
+        lens.event.cancel_reason.map(|reason| reason.as_str()),
+        None,
+        "the cancellation of the first request must not stop the lens"
+    );
+    let answered = interaction
+        .client
+        .expect_message("lens response", |msg| match msg {
+            Message::Response(x) if x.id == id => Some(Ok(x.error.is_none())),
+            _ => None,
+        })
+        .unwrap();
+    assert!(answered, "the lens must be answered with its result");
+    interaction.shutdown().unwrap();
+}
+
 #[test]
 fn test_reference_code_lens_does_not_block_interactive_references() {
     let root = get_test_files_root();
@@ -1155,15 +1366,13 @@ fn test_reference_code_lens_does_not_block_interactive_references() {
     wait_for_dispatch(interactive.id().to_string());
     interaction.client.cancel_request(canceled.id());
     interaction.client.cancel_request(first.id());
-    let deadline = Instant::now() + timeout;
-    let mut cancellations = 0;
-    while cancellations < 2 {
-        let event = events.recv_deadline(deadline).unwrap();
-        if matches!(&event.event.kind, TelemetryEventKind::LspEvent(name) if name == "CancelRequest")
-        {
-            cancellations += 1;
-        }
-    }
+    // Cancellations are answered when they arrive, even for the running first lens.
+    canceled
+        .expect_response_error_code(ErrorCode::RequestCanceled as i32)
+        .unwrap();
+    first
+        .expect_response_error_code(ErrorCode::RequestCanceled as i32)
+        .unwrap();
     // Interactive references must finish while the first lens is still blocked.
     assert_eq!(calls.recv_timeout(timeout).unwrap(), "symbols.run");
     interactive
@@ -1190,12 +1399,6 @@ fn test_reference_code_lens_does_not_block_interactive_references() {
         .unwrap();
     assert_eq!(calls.recv_timeout(timeout).unwrap(), "symbols.run");
     release.send(()).unwrap();
-    first
-        .expect_response_error_code(ErrorCode::RequestCanceled as i32)
-        .unwrap();
-    canceled
-        .expect_response_error_code(ErrorCode::RequestCanceled as i32)
-        .unwrap();
     assert_eq!(calls.recv_timeout(timeout).unwrap(), "symbols.run");
     live.expect_response_with(|lens| {
         has_reference_lens(&lens, 4, "3 references", 3)

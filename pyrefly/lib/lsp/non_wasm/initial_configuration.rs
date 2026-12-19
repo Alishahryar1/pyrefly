@@ -177,7 +177,6 @@ fn can_process_while_waiting(event: &LspEvent) -> bool {
     matches!(
         event,
         LspEvent::RecheckFinished
-            | LspEvent::CancelRequest(_)
             | LspEvent::InitialWorkspaceConfigurationApplied
             | LspEvent::LspResponse(_)
             | LspEvent::Exit
@@ -192,18 +191,25 @@ mod tests {
     use lsp_types::VersionedTextDocumentIdentifier;
 
     use super::*;
+    use crate::lsp::non_wasm::pending_requests::PendingRequests;
     use crate::lsp::non_wasm::protocol::Request;
     use crate::lsp::non_wasm::protocol::Response;
 
     const CONFIGURATION_REQUEST: i32 = 0;
 
     fn request(id: i32) -> LspEvent {
-        LspEvent::LspRequest(Request {
-            id: RequestId::from(id),
-            method: "test/query".to_owned(),
-            params: serde_json::Value::Null,
-            activity_key: None,
-        })
+        let id = RequestId::from(id);
+        let (sender, _) = crossbeam_channel::unbounded();
+        let responder = PendingRequests::new(sender).register(id.clone()).unwrap();
+        LspEvent::LspRequest(
+            Request {
+                id,
+                method: "test/query".to_owned(),
+                params: serde_json::Value::Null,
+                activity_key: None,
+            },
+            responder,
+        )
     }
 
     fn edit() -> LspEvent {
@@ -231,7 +237,7 @@ mod tests {
 
     fn request_id(event: &QueuedEvent) -> Option<RequestId> {
         match event.event() {
-            LspEvent::LspRequest(request) => Some(request.id.clone()),
+            LspEvent::LspRequest(request, _) => Some(request.id.clone()),
             _ => None,
         }
     }
@@ -278,18 +284,16 @@ mod tests {
     }
 
     #[test]
-    fn test_cancellation_passes_while_waiting() {
+    fn test_recheck_finished_passes_while_waiting() {
         let queue = LspQueue::new();
         let mut events = waiting_events(&queue);
         queue.send(request(1)).unwrap();
-        queue
-            .send(LspEvent::CancelRequest(RequestId::from(1)))
-            .unwrap();
+        queue.send(LspEvent::RecheckFinished).unwrap();
         queue.send(configuration_response()).unwrap();
 
         assert!(matches!(
             events.recv().unwrap().event(),
-            LspEvent::CancelRequest(_)
+            LspEvent::RecheckFinished
         ));
         assert!(matches!(
             events.recv().unwrap().event(),
