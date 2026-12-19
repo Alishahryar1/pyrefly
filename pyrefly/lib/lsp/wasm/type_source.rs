@@ -44,8 +44,13 @@ mod impl_ {
     use lsp_types::Uri;
     use pyrefly_build::handle::Handle;
     use pyrefly_graph::index::Idx;
+    use pyrefly_python::ast::Ast;
     use pyrefly_python::module::Module;
     use pyrefly_python::short_identifier::ShortIdentifier;
+    use pyrefly_types::facet::UnresolvedFacetChain;
+    use pyrefly_types::facet::UnresolvedFacetKind;
+    use ruff_python_ast::AnyNodeRef;
+    use ruff_python_ast::Expr;
     use ruff_python_ast::ExprContext;
     use ruff_text_size::Ranged;
     use ruff_text_size::TextRange;
@@ -57,6 +62,9 @@ mod impl_ {
     use crate::binding::binding::FirstUse;
     use crate::binding::binding::Key;
     use crate::binding::bindings::Bindings;
+    use crate::binding::narrow::AtomicNarrowOp;
+    use crate::binding::narrow::NarrowOp;
+    use crate::binding::narrow::identifier_and_chain_for_expr;
     use crate::lsp::wasm::type_source::set_display_pos_fragment;
     use crate::state::lsp::IdentifierContext;
     use crate::state::state::Transaction;
@@ -99,14 +107,43 @@ mod impl_ {
         Some(truncated)
     }
 
+    /// At most this many of the narrows a read sees are listed, the latest ones; the earlier ones
+    /// are counted.
+    const MAX_NARROW_SOURCES: usize = 10;
+
+    /// Whether `op` narrows the facet `facet` of its name: it narrows the name itself, the facet,
+    /// or a facet that contains it or that it contains. A placeholder narrows nothing, and the
+    /// positional slot of a class pattern may be any attribute.
+    fn narrows_facet(op: &NarrowOp, facet: &UnresolvedFacetChain) -> bool {
+        match op {
+            NarrowOp::Atomic(_, AtomicNarrowOp::Placeholder) => false,
+            NarrowOp::Atomic(None, _) => true,
+            NarrowOp::Atomic(Some(subject), _) => subject
+                .chain
+                .facets()
+                .iter()
+                .zip(facet.facets().iter())
+                .all(|(a, b)| {
+                    a == b
+                        || matches!(a, UnresolvedFacetKind::MatchArg { .. })
+                        || matches!(b, UnresolvedFacetKind::MatchArg { .. })
+                }),
+            NarrowOp::And(ops) | NarrowOp::Or(ops) => ops.iter().any(|op| narrows_facet(op, facet)),
+            NarrowOp::JoinBranch(x) => narrows_facet(&x.op, facet),
+        }
+    }
+
     /// The narrows a read sees, earliest first: a test such as `a and b` narrows a name once per
-    /// operand, each narrow continuing the one before.
+    /// operand, each narrow continuing the one before. For a read of `facet` of the name, only the
+    /// narrows of that facet.
     fn narrow_sources_for_key(
         bindings: &Bindings,
         module: &Module,
         start_idx: Idx<Key>,
+        facet: Option<&UnresolvedFacetChain>,
     ) -> Vec<String> {
         let mut sources = Vec::new();
+        let mut earlier = 0;
         let mut current = start_idx;
         let mut seen = SmallSet::new();
         while seen.insert(current) {
@@ -116,23 +153,55 @@ mod impl_ {
                     let Key::Narrow(x) = bindings.idx_to_key(current) else {
                         break;
                     };
-                    let (name, op_range, _) = x.as_ref();
-                    let location = format_type_source_location(module, *op_range);
-                    let mut msg = format!("Narrowed by condition at {location}");
-                    if let Some(snippet) = op
-                        .as_python_snippet(name, &|range| format_code_snippet(module, range))
-                        .or_else(|| format_code_snippet(module, *op_range))
-                    {
-                        msg.push_str(&format!(": `{snippet}`"));
+                    if facet.is_none_or(|facet| narrows_facet(op, facet)) {
+                        if sources.len() == MAX_NARROW_SOURCES {
+                            earlier += 1;
+                        } else {
+                            let (name, op_range, _) = x.as_ref();
+                            let location = format_type_source_location(module, *op_range);
+                            let mut msg = format!("Narrowed by condition at {location}");
+                            if let Some(snippet) = op
+                                .as_python_snippet(name, &|range| {
+                                    format_code_snippet(module, range)
+                                })
+                                .or_else(|| format_code_snippet(module, *op_range))
+                            {
+                                msg.push_str(&format!(": `{snippet}`"));
+                            }
+                            sources.push(msg);
+                        }
                     }
-                    sources.push(msg);
                     current = *prior;
                 }
                 _ => break,
             }
         }
+        match earlier {
+            0 => {}
+            1 => sources.push("Narrowed by 1 earlier condition".to_owned()),
+            _ => sources.push(format!("Narrowed by {earlier} earlier conditions")),
+        }
         sources.reverse();
         sources
+    }
+
+    /// The facet of its name that the attribute expression with `range` reads, such as `.a` of
+    /// `x.a`.
+    fn attribute_facet(
+        transaction: &Transaction<'_>,
+        handle: &Handle,
+        range: TextRange,
+    ) -> Option<UnresolvedFacetChain> {
+        let ast = transaction.get_ast(handle)?;
+        Ast::locate_node(&ast, range.start())
+            .into_iter()
+            .find_map(|node| match node {
+                AnyNodeRef::ExprAttribute(attribute) if attribute.range() == range => {
+                    identifier_and_chain_for_expr(&Expr::Attribute(attribute.clone()))
+                        .map(|(_, chain)| chain)
+                }
+                _ => None,
+            })
     }
 
     fn definition_short_identifier(bindings: &Bindings, idx: Idx<Key>) -> Option<ShortIdentifier> {
@@ -209,10 +278,10 @@ mod impl_ {
         let Some(identifier_with_context) = transaction.identifier_at(handle, position) else {
             return Vec::new();
         };
-        let is_attribute_hover = matches!(
-            &identifier_with_context.context,
-            IdentifierContext::Attribute { .. }
-        );
+        let attribute_range = match &identifier_with_context.context {
+            IdentifierContext::Attribute { range, .. } => Some(*range),
+            _ => None,
+        };
         let idx = match &identifier_with_context.context {
             IdentifierContext::Expr(expr_context) => match expr_context {
                 ExprContext::Store => bindings.key_to_idx_hashed_opt(Hashed::new(
@@ -234,10 +303,11 @@ mod impl_ {
         let Some(idx) = idx else {
             return Vec::new();
         };
-        let mut sources = narrow_sources_for_key(bindings, &module, idx);
-        if is_attribute_hover {
-            return sources;
+        if let Some(range) = attribute_range {
+            let facet = attribute_facet(transaction, handle, range);
+            return narrow_sources_for_key(bindings, &module, idx, facet.as_ref());
         }
+        let mut sources = narrow_sources_for_key(bindings, &module, idx, None);
         if let Some(first_use_source) = first_use_source_for_key(bindings, &module, idx, position) {
             sources.push(first_use_source);
         }
