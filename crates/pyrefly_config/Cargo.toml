@@ -12,7 +12,7 @@ license = "MIT"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env", "string", "unicode", "wrap_help"] }
-configparser = { version = "3.3.0", features = ["indexmap"] }
+configparser = { version = "3.3.1", features = ["indexmap"] }
 convert_case = "0.12"
 derivative = "2.2"
 dupe = "0.9.1"
