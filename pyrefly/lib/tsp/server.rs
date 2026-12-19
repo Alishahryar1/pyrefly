@@ -36,6 +36,7 @@ use pyrefly_tsp_types::TSPNotificationMethods;
 use pyrefly_tsp_types::TSPRequests;
 use pyrefly_util::telemetry::QueueName;
 use pyrefly_util::telemetry::Telemetry;
+use pyrefly_util::telemetry::TelemetryCancelReason;
 use pyrefly_util::telemetry::TelemetryEvent;
 use pyrefly_util::telemetry::TelemetryEventKind;
 use serde::Serialize;
@@ -456,6 +457,23 @@ impl<T: TspInterface> TspServer<T> {
                 || is_semantic_tokens_request(request)
                 || matches!(event.event(), LspEvent::TspExtraRequest { .. }))
         {
+            // The main loop records a cancellation from the main connection when it receives
+            // it. Extra connections do not forward cancellations.
+            if matches!(event.event(), LspEvent::LspRequest(_))
+                && canceled_requests.remove(&request.id)
+            {
+                telemetry_event.request_id = Some(request.id.to_string());
+                telemetry_event.cancel_reason = Some(TelemetryCancelReason::Client);
+                reply.send(Response::new_err(
+                    request.id.clone(),
+                    ErrorCode::RequestCanceled as i32,
+                    format!(
+                        "Request {} ({}) is canceled due to explicit cancellation",
+                        request.method, request.id
+                    ),
+                ));
+                return Ok(ProcessEvent::Continue);
+            }
             if request.method == TYPE_FACTS_METHOD {
                 self.handle_type_facts(ide_transaction_manager, telemetry_event, request, reply);
                 return Ok(ProcessEvent::Continue);

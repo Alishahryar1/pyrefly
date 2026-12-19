@@ -22,8 +22,10 @@ use lsp_types::Notification as _;
 use lsp_types::Request as _;
 use lsp_types::Uri;
 use pretty_assertions::assert_eq;
+use pyrefly_lsp_test::object_model::TestTelemetry;
 use pyrefly_util::fs_anyhow::read_to_string;
 use pyrefly_util::telemetry::NoTelemetry;
+use pyrefly_util::telemetry::Telemetry;
 use pyrefly_util::thread_pool::TEST_THREAD_COUNT;
 use serde_json::Value;
 
@@ -652,6 +654,15 @@ impl TspInteraction {
 
     /// Starts a server as `pyrefly tsp --config <config>` would.
     pub(crate) fn with_config(config: Option<PathBuf>) -> Self {
+        Self::start(config, NoTelemetry)
+    }
+
+    /// Starts a server that records its telemetry in `telemetry`.
+    pub(crate) fn with_telemetry(telemetry: TestTelemetry) -> Self {
+        Self::start(None, telemetry)
+    }
+
+    fn start(config: Option<PathBuf>, telemetry: impl Telemetry + 'static) -> Self {
         init_test();
 
         let ((conn_server, server_reader), (conn_client, _client_reader)) = Connection::memory();
@@ -676,7 +687,7 @@ impl TspInteraction {
                 conn_server,
                 server_reader,
                 args,
-                &NoTelemetry,
+                &telemetry,
                 None,
                 TEST_THREAD_COUNT,
                 None,

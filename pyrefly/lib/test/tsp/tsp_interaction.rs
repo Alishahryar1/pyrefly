@@ -8,6 +8,7 @@
 //! Tests for TSP (Type Server Protocol) request handlers
 
 mod background_requests;
+mod cancellation;
 mod explicit_config;
 #[cfg(unix)]
 mod extra_connection;
