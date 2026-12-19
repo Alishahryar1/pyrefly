@@ -496,6 +496,16 @@ impl TypeInfo {
         }
     }
 
+    /// Deep-force the types of this `TypeInfo` with `force` and seal them (see `TypeInfo::seal`).
+    /// `force` must replace every `Var`, as `Solver::force_mut` does, so forcing a type again leaves
+    /// it unchanged. Layers of facets forced this way are shared, not copied and forced again.
+    pub fn force_and_seal(&mut self, force: &mut dyn FnMut(&mut Type)) {
+        force(&mut self.ty);
+        if let Some(facets) = &mut self.facets {
+            facets.force_and_seal(force);
+        }
+    }
+
     /// Record that the types that `visit_fresh` visits have been processed for an answer: pinned,
     /// expanded and sanitized. A `TypeInfo` that starts from this one visits only what it adds.
     pub fn seal(&mut self) {
@@ -590,7 +600,8 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for TypeInfo {
 /// A layer is sealed once the types in it, including the nested facets of its entries, have been
 /// processed as part of an answer (see `TypeInfo::seal`): `TypeInfo::visit_fresh` and
 /// `TypeInfo::visit_fresh_mut` visit only the layers above the sealed ones, at every level of
-/// nested facets, which are the ones a binding created.
+/// nested facets, which are the ones a binding created. It is forced once they have been deep-forced
+/// as part of an answer (see `TypeInfo::force_and_seal`), which leaves no `Var` in them.
 #[derive(Clone)]
 struct NarrowedFacets(Arc<FacetLayer>);
 
@@ -637,6 +648,19 @@ impl LayerEntry {
     }
 }
 
+/// How far the types in a layer have been processed. A layer's state is never ahead of the state
+/// of the layer below it, so a walk that stops at the first sealed or forced layer has seen every
+/// layer that is not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LayerState {
+    /// The layer can still be changed in place.
+    Fresh,
+    /// The types have been processed as part of an answer.
+    Sealed,
+    /// The types have been deep-forced as part of an answer, so they have no `Var`.
+    Forced,
+}
+
 #[derive(Clone)]
 struct FacetLayer {
     /// The facets this layer changes. The facets it sets, and does not keep in place, come after
@@ -648,8 +672,14 @@ struct FacetLayer {
     depth: u32,
     /// The number of facets in this layer and the layers below.
     len: usize,
-    /// Whether the types in this layer and the layers below have been processed.
-    sealed: bool,
+    /// How far the types in this layer have been processed.
+    state: LayerState,
+}
+
+impl FacetLayer {
+    fn is_sealed(&self) -> bool {
+        self.state >= LayerState::Sealed
+    }
 }
 
 impl Default for NarrowedFacets {
@@ -701,7 +731,7 @@ impl NarrowedFacets {
                 .collect(),
             below: None,
             depth: 0,
-            sealed: false,
+            state: LayerState::Fresh,
         }))
     }
 
@@ -765,8 +795,9 @@ impl NarrowedFacets {
     }
 
     /// The layers of this chain above `base`, which must be a layer of it, or all of them if
-    /// `base` is `None`, merged into one layer on top of `base`, with `sealed`.
-    fn merged(&self, base: Option<&Self>, sealed: bool) -> Self {
+    /// `base` is `None`, merged into one layer on top of `base`, with `state`, which must not be ahead
+    /// of the state of any of the merged layers.
+    fn merged(&self, base: Option<&Self>, state: LayerState) -> Self {
         let is_base = |facets: &Self| base.is_some_and(|base| Arc::ptr_eq(&facets.0, &base.0));
         let mut layers = Vec::with_capacity(self.0.depth as usize + 1);
         let mut layer = Some(self);
@@ -822,13 +853,13 @@ impl NarrowedFacets {
             depth: base.map_or(0, |base| base.0.depth + 1),
             len: self.len(),
             below: base.cloned(),
-            sealed,
+            state,
         }))
     }
 
     /// Merge the top layers of this chain as described on [NarrowedFacets].
     fn compact(&mut self) {
-        if !self.0.sealed || self.0.depth < MIN_COMPACTED_DEPTH {
+        if !self.0.is_sealed() || self.0.depth < MIN_COMPACTED_DEPTH {
             return;
         }
         let mut entries = self.0.own.len();
@@ -842,25 +873,25 @@ impl NarrowedFacets {
             merges += 1;
         }
         if merges > 0 {
-            *self = self.merged(base, self.0.sealed);
+            *self = self.merged(base, self.0.state);
         }
     }
 
     /// A layer that a change can be made in: the top layer if it is unsealed and not shared, or else
     /// a new one, on top of this chain or of a flattened copy of it.
     fn top_mut(&mut self) -> &mut FacetLayer {
-        let reuse = !self.0.sealed && Arc::get_mut(&mut self.0).is_some();
+        let reuse = !self.0.is_sealed() && Arc::get_mut(&mut self.0).is_some();
         if !reuse {
             let len = self.len();
             *self = if len <= SMALL_FACETS && self.0.below.is_none() {
                 let mut layer = (*self.0).clone();
-                layer.sealed = false;
+                layer.state = LayerState::Fresh;
                 Self(Arc::new(layer))
             } else if len <= SMALL_FACETS {
-                self.merged(None, false)
+                self.merged(None, LayerState::Fresh)
             } else {
                 let below = if self.0.depth + 1 >= MAX_FACET_LAYERS {
-                    self.merged(None, self.0.sealed)
+                    self.merged(None, self.0.state)
                 } else {
                     self.clone()
                 };
@@ -869,7 +900,7 @@ impl NarrowedFacets {
                     depth: below.0.depth + 1,
                     len,
                     below: Some(below),
-                    sealed: false,
+                    state: LayerState::Fresh,
                 }))
             };
         }
@@ -887,7 +918,7 @@ impl NarrowedFacets {
         // rather than copy it, so that the entry's nested facets are not shared with a copy and can
         // change in place too. The layer holds a removal until the new entry replaces it.
         let taken = match Arc::get_mut(&mut self.0) {
-            Some(layer) if !layer.sealed => layer
+            Some(layer) if !layer.is_sealed() => layer
                 .own
                 .get_mut(facet)
                 .map(|entry| mem::replace(entry, LayerEntry::Removed)),
@@ -946,7 +977,7 @@ impl NarrowedFacets {
 
     /// The walk of `seal`, without compacting the chains below the top one.
     fn seal_layers(&mut self) {
-        if self.0.sealed {
+        if self.0.is_sealed() {
             return;
         }
         let Some(layer) = Arc::get_mut(&mut self.0) else {
@@ -954,14 +985,40 @@ impl NarrowedFacets {
         };
         if let Some(below) = &mut layer.below {
             below.seal_layers();
-            if !below.0.sealed {
+            if !below.0.is_sealed() {
                 return;
             }
         }
         for entry in layer.own.values_mut().filter_map(LayerEntry::value_mut) {
             entry.seal();
         }
-        layer.sealed = true;
+        layer.state = LayerState::Sealed;
+    }
+
+    /// Deep-force the types in the layers above the forced ones, and in the same way the nested
+    /// facets of their entries, then mark those layers forced. The walk stops at the first forced
+    /// layer, since only forced layers lie below it. A layer that is shared, with another answer or
+    /// with a sealed chain that was not forced, is copied before it is forced, so a layer is only
+    /// marked forced once its own types have been forced; the forced layers below it stay shared.
+    /// Then compact the chain, as `seal` does.
+    fn force_and_seal(&mut self, force: &mut dyn FnMut(&mut Type)) {
+        self.force_and_seal_layers(force);
+        self.compact();
+    }
+
+    /// The walk of `force_and_seal`, without compacting the chains below the top one.
+    fn force_and_seal_layers(&mut self, force: &mut dyn FnMut(&mut Type)) {
+        if self.0.state == LayerState::Forced {
+            return;
+        }
+        let layer = Arc::make_mut(&mut self.0);
+        for entry in layer.own.values_mut().filter_map(LayerEntry::value_mut) {
+            entry.force_and_seal(force);
+        }
+        if let Some(below) = &mut layer.below {
+            below.force_and_seal_layers(force);
+        }
+        layer.state = LayerState::Forced;
     }
 
     /// Visit the types in the layers above the sealed ones, and in the same way the nested facets of
@@ -969,7 +1026,7 @@ impl NarrowedFacets {
     fn visit_fresh<'a>(&'a self, f: &mut dyn FnMut(&'a Type)) {
         let mut layer = Some(self);
         while let Some(facets) = layer
-            && !facets.0.sealed
+            && !facets.0.is_sealed()
         {
             for entry in facets.0.own.values().filter_map(LayerEntry::value) {
                 entry.visit_fresh(f);
@@ -980,7 +1037,7 @@ impl NarrowedFacets {
 
     /// Like `visit_fresh`, mutably.
     fn visit_fresh_mut(&mut self, f: &mut dyn FnMut(&mut Type)) {
-        if self.0.sealed {
+        if self.0.is_sealed() {
             return;
         }
         let layer = Arc::make_mut(&mut self.0);
@@ -1333,10 +1390,10 @@ impl Visit<Type> for NarrowedFacets {
 impl VisitMut<Type> for NarrowedFacets {
     fn recurse_mut(&mut self, f: &mut dyn FnMut(&mut Type)) {
         if self.0.below.is_some() {
-            *self = self.merged(None, false);
+            *self = self.merged(None, LayerState::Fresh);
         }
         let layer = Arc::make_mut(&mut self.0);
-        layer.sealed = false;
+        layer.state = LayerState::Fresh;
         for value in layer.own.values_mut().filter_map(LayerEntry::value_mut) {
             value.visit_mut(f);
         }
@@ -1410,6 +1467,28 @@ impl NarrowedFacet {
                     Self::WithRoot(root_ty, nested)
                 }
             },
+        }
+    }
+
+    /// Deep-force this facet's own types, and the nested facets in their layers above the forced
+    /// ones (see `NarrowedFacets::force_and_seal`).
+    fn force_and_seal(&mut self, force: &mut dyn FnMut(&mut Type)) {
+        match self {
+            Self::Leaf(ty) => force(ty),
+            Self::WithRoot(ty, facets) => {
+                force(ty);
+                facets.force_and_seal(force);
+            }
+            Self::WithoutRoot {
+                completion_ty,
+                facets,
+                ..
+            } => {
+                if let Some(ty) = completion_ty {
+                    force(ty);
+                }
+                facets.force_and_seal(force);
+            }
         }
     }
 
@@ -1769,6 +1848,7 @@ mod tests {
     use crate::type_info::JoinBase;
     use crate::type_info::JoinStyle;
     use crate::type_info::LayerEntry;
+    use crate::type_info::LayerState;
     use crate::type_info::MAX_FACET_LAYERS;
     use crate::type_info::MIN_COMPACTED_DEPTH;
     use crate::type_info::NarrowedFacet;
@@ -1861,7 +1941,7 @@ mod tests {
             facets: type_info
                 .facets
                 .as_ref()
-                .map(|facets| facets.merged(None, true)),
+                .map(|facets| facets.merged(None, LayerState::Sealed)),
         };
         let join = |branches: Vec<TypeInfo>| {
             TypeInfo::join(
@@ -2149,7 +2229,7 @@ mod tests {
             facets: type_info
                 .facets
                 .as_ref()
-                .map(|facets| facets.merged(None, true)),
+                .map(|facets| facets.merged(None, LayerState::Sealed)),
         };
         let mut written = WrittenFacets::default();
         written.add(&attribute(3));
@@ -2277,6 +2357,111 @@ mod tests {
         let mut count = 0;
         type_info.visit(&mut |_| count += 1);
         assert_eq!(count, 42);
+    }
+
+    #[test]
+    fn test_type_info_force_and_seal_skips_forced_layers() {
+        let env = TestTypeEnv::new();
+        // Sealed but not forced, as an answer outside a cycle is: forcing visits every type, in
+        // place.
+        let mut base = many_narrows(&env);
+        let mut count = 0;
+        base.force_and_seal(&mut |_| count += 1);
+        assert_eq!(count, 41);
+        let base_facets = base.facets.clone().unwrap();
+        assert_eq!(base_facets.0.state, LayerState::Forced);
+        // An answer that starts from it forces only its own type and the narrow it adds, and keeps
+        // sharing the forced layers.
+        let mut type_info = base.clone();
+        type_info.add_narrow(&attribute(40), fake_class_type(&env, "Baz"));
+        let mut visited = Vec::new();
+        type_info.force_and_seal(&mut |ty| visited.push(ty.clone()));
+        assert_eq!(
+            visited,
+            vec![fake_class_type(&env, "Foo"), fake_class_type(&env, "Baz")]
+        );
+        let facets = type_info.facets.as_ref().unwrap();
+        let below = facets
+            .0
+            .below
+            .as_ref()
+            .expect("the narrow should add a layer");
+        assert!(
+            Arc::ptr_eq(&below.0, &base_facets.0),
+            "forcing should not copy the forced layers"
+        );
+        // Forcing it again visits only its type, sealing it changes nothing, and a plain visit
+        // still visits every type.
+        let mut count = 0;
+        type_info.force_and_seal(&mut |_| count += 1);
+        assert_eq!(count, 1);
+        type_info.seal();
+        assert_eq!(
+            type_info.facets.as_ref().unwrap().0.state,
+            LayerState::Forced
+        );
+        let mut count = 0;
+        type_info.visit(&mut |_| count += 1);
+        assert_eq!(count, 42);
+    }
+
+    #[test]
+    fn test_type_info_force_and_seal_copies_shared_unforced_layers() {
+        let env = TestTypeEnv::new();
+        // A forced answer, then one that starts from it and is only sealed, as an answer outside a
+        // cycle is, then one that starts from that and is forced: the sealed layer, which the second
+        // answer still holds, is forced in a copy, and the forced layer below it stays shared.
+        let mut base = many_narrows(&env);
+        base.force_and_seal(&mut |_| {});
+        let base_facets = base.facets.clone().unwrap();
+        let mut sealed = base.clone();
+        sealed.add_narrow(&attribute(40), fake_class_type(&env, "Baz"));
+        sealed.seal();
+        let mut type_info = sealed.clone();
+        type_info.add_narrow(&attribute(41), fake_class_type(&env, "Qux"));
+        let mut visited = Vec::new();
+        type_info.force_and_seal(&mut |ty| visited.push(ty.clone()));
+        assert_eq!(
+            visited,
+            vec![
+                fake_class_type(&env, "Foo"),
+                fake_class_type(&env, "Qux"),
+                fake_class_type(&env, "Baz")
+            ]
+        );
+        let sealed_facets = sealed.facets.as_ref().unwrap();
+        assert_eq!(
+            sealed_facets.0.state,
+            LayerState::Sealed,
+            "the other answer's layer should not be marked forced"
+        );
+        let facets = type_info.facets.as_ref().unwrap();
+        let copied = facets.0.below.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(&copied.0, &sealed_facets.0));
+        assert_eq!(copied.0.state, LayerState::Forced);
+        assert!(Arc::ptr_eq(
+            &copied.0.below.as_ref().unwrap().0,
+            &base_facets.0
+        ));
+    }
+
+    #[test]
+    fn test_type_info_force_and_seal_skips_forced_nested_layers() {
+        let env = TestTypeEnv::new();
+        // Narrow the attributes `x0` to `x39` of the attribute `foo`, forcing after each narrow as
+        // an answer in a cycle is forced.
+        let mut type_info = TypeInfo::of_ty(fake_class_type(&env, "Foo"));
+        for i in 0..40 {
+            type_info.add_narrow(&nested_attribute(i), fake_class_type(&env, "Bar"));
+            type_info.force_and_seal(&mut |_| {});
+        }
+        type_info.add_narrow(&nested_attribute(40), fake_class_type(&env, "Baz"));
+        let mut visited = Vec::new();
+        type_info.force_and_seal(&mut |ty| visited.push(ty.clone()));
+        assert_eq!(
+            visited,
+            vec![fake_class_type(&env, "Foo"), fake_class_type(&env, "Baz")]
+        );
     }
 
     #[test]
@@ -2447,7 +2632,7 @@ mod tests {
             facets: type_info
                 .facets
                 .as_ref()
-                .map(|facets| facets.merged(None, true)),
+                .map(|facets| facets.merged(None, LayerState::Sealed)),
         };
         let branches = vec![branch("Baz"), branch("Qux")];
         let branch_facets: Vec<_> = branches
@@ -2656,7 +2841,7 @@ mod tests {
             Some(LayerEntry::Moved(_))
         ));
         assert_eq!(order(&merged), expected);
-        assert_eq!(order(&merged.merged(None, true)), expected);
+        assert_eq!(order(&merged.merged(None, LayerState::Sealed)), expected);
         assert_eq!(merged.get(&key(0)), Some(&other));
     }
 

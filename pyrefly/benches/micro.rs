@@ -1399,6 +1399,37 @@ fn loop_carried(c: &mut Criterion) {
     }
 }
 
+/// Write `fields` attributes in turn. An augmented assignment keeps the stores in the
+/// cycle so the benchmark exercises forcing even when plain writes can be projected.
+/// With `errors`, every tenth store assigns a value of the wrong type.
+fn loop_of_field_stores(count: usize, fields: usize, errors: bool) -> String {
+    let declarations = joined(fields, "\n", |i| format!("    b{i}: int = 0"));
+    let stores = joined(count, "\n", |i| {
+        let value = if errors && i % 10 == 9 { "'s'" } else { "1" };
+        format!("        x.b{} = {value}", i % fields)
+    });
+    format!(
+        "class Foo:\n    a: int = 0\n{declarations}\n\
+         def g(x: Foo, flag: bool):\n    return f(x, flag)\n\
+         def f(x: Foo, flag: bool):\n    x.a = 7\n    while flag:\n        x.b0 += 0\n{stores}\n        x.a = 2\n    return x.a"
+    )
+}
+
+fn loop_field_stores(c: &mut Criterion) {
+    let count = 5000;
+    for fields in [2, 100, 1000] {
+        for errors in [false, true] {
+            let suffix = if errors { "_erroring" } else { "" };
+            measure(
+                c,
+                &format!("loop_field_stores/{fields}_fields_{count}{suffix}"),
+                loop_of_field_stores(count, fields, errors),
+                if errors { count / 10 } else { 0 },
+            );
+        }
+    }
+}
+
 /// At the loop head, `x.a` settles before the stores that carry it through the body.
 /// They all use the current value on the last pass, including any ill-typed stores.
 fn loop_convergence(c: &mut Criterion) {
@@ -2269,6 +2300,7 @@ criterion_group!(
     pandas_method_dispatch,
     loop_carried,
     loop_convergence,
+    loop_field_stores,
     return_inference,
     numeric_library,
     comment_heavy_module,

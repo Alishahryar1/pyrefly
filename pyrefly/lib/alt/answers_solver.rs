@@ -3463,8 +3463,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // for convergence comparisons: without forcing, structurally identical
         // answers can appear different due to unresolved Var IDs.
         let mut forced = answer;
-        forced.visit_mut(&mut |x| self.current.solver().force_mut(x, self));
-        K::seal(&mut forced);
+        K::force_and_seal(&mut forced, &mut |x| {
+            self.current.solver().force_mut(x, self)
+        });
 
         let answer_erased = AnyAnswer::new::<K>(AnswerBox::new(forced));
 

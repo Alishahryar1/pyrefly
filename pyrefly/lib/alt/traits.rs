@@ -20,6 +20,7 @@ use pyrefly_types::types::TParams;
 use pyrefly_types::types::Type;
 use pyrefly_types::types::Var;
 use pyrefly_util::visit::Visit;
+use pyrefly_util::visit::VisitMut;
 use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
 
@@ -189,6 +190,13 @@ pub(crate) trait Solve<Ans: LookupAnswer>: Keyed {
 
     /// Record that the types of `answer` have been processed, before recording it.
     fn seal(_answer: &mut Self::Answer) {}
+
+    /// Deep-force the types of `answer` with `force`, which replaces every `Var`, and record that
+    /// they have been processed, before recording it.
+    fn force_and_seal(answer: &mut Self::Answer, force: &mut dyn FnMut(&mut Type)) {
+        answer.visit_mut(force);
+        Self::seal(answer);
+    }
 }
 
 impl<Ans: LookupAnswer> Solve<Ans> for Key {
@@ -281,6 +289,10 @@ impl<Ans: LookupAnswer> Solve<Ans> for Key {
 
     fn seal(answer: &mut TypeInfo) {
         answer.seal();
+    }
+
+    fn force_and_seal(answer: &mut TypeInfo, force: &mut dyn FnMut(&mut Type)) {
+        answer.force_and_seal(force);
     }
 }
 
