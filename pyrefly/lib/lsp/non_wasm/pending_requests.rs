@@ -32,6 +32,7 @@ use lsp_server::ErrorCode;
 use lsp_server::RequestId;
 use pyrefly_util::lock::Mutex;
 use pyrefly_util::task_heap::CancellationHandle;
+use serde::Serialize;
 use tracing::info;
 
 use crate::lsp::non_wasm::protocol::Message;
@@ -205,6 +206,11 @@ impl Responder {
         {
             request.cancellation = None;
         }
+    }
+
+    /// Answer the request with `result` if it is still unanswered.
+    pub(crate) fn ok(&self, result: impl Serialize) {
+        self.send(Response::new_ok(self.id.clone(), result));
     }
 
     /// Send `response` if the request is still unanswered.

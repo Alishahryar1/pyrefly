@@ -2612,7 +2612,7 @@ impl Server {
                                     None
                                 }
                             };
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if let Some(params) = as_request::<DeclarationRequest>(&x) {
@@ -2629,7 +2629,7 @@ impl Server {
                                     None
                                 }
                             };
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if let Some(params) = as_request::<TypeDefinitionRequest>(&x) {
@@ -2643,7 +2643,7 @@ impl Server {
                                     None
                                 }
                             };
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if let Some(params) = as_request::<ImplementationRequest>(&x) {
@@ -2656,7 +2656,7 @@ impl Server {
                                 params,
                                 telemetry_event.activity_key.clone(),
                             ) {
-                                responder.send(new_response(x.id, Ok(None::<()>)));
+                                responder.ok(None::<()>);
                                 telemetry_event.set_empty_response_reason(reason);
                             }
                         }
@@ -2678,7 +2678,7 @@ impl Server {
                                     None
                                 }
                             };
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if let Some(params) = as_request::<CompletionRequest>(&x) {
@@ -2686,10 +2686,10 @@ impl Server {
                         Err(response) => responder.send(response),
                         Ok(params) => match self.completion(&transaction, params) {
                             Ok(response) => {
-                                responder.send(new_response(x.id, Ok(response)));
+                                responder.ok(response);
                             }
                             Err(reason) => {
-                                responder.send(new_response(x.id, Ok(None::<CompletionResponse>)));
+                                responder.ok(None::<CompletionResponse>);
                                 telemetry_event.set_empty_response_reason(reason);
                             }
                         },
@@ -2700,7 +2700,7 @@ impl Server {
                         Ok(params) => {
                             self.record_completion_mru(&params);
                             let item = self.completion_resolve(&transaction, params);
-                            responder.send(new_response(x.id, Ok(item)));
+                            responder.ok(item);
                         }
                     }
                 } else if let Some(params) = as_request::<DocumentHighlightRequest>(&x) {
@@ -2714,7 +2714,7 @@ impl Server {
                                     None
                                 }
                             };
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if let Some(params) = as_request::<ReferencesRequest>(&x) {
@@ -2727,7 +2727,7 @@ impl Server {
                                 params,
                                 telemetry_event.activity_key.clone(),
                             ) {
-                                responder.send(new_response(x.id, Ok(None::<()>)));
+                                responder.ok(None::<()>);
                                 telemetry_event.set_empty_response_reason(reason);
                             }
                         }
@@ -2769,7 +2769,7 @@ impl Server {
                                         params,
                                         telemetry_event.activity_key.clone(),
                                     ) {
-                                        responder.send(new_response(x.id, Ok(None::<()>)));
+                                        responder.ok(None::<()>);
                                         telemetry_event.set_empty_response_reason(reason);
                                     }
                                 }
@@ -2777,7 +2777,7 @@ impl Server {
                                     responder.send(rename_refusal_response(x.id, &refusal));
                                 }
                                 Err(reason) => {
-                                    responder.send(new_response(x.id, Ok(None::<()>)));
+                                    responder.ok(None::<()>);
                                     telemetry_event.set_empty_response_reason(reason);
                                 }
                             }
@@ -2794,7 +2794,7 @@ impl Server {
                                     None
                                 }
                             };
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if let Some(params) = as_request::<HoverRequestWithVerbosity>(&x) {
@@ -2816,7 +2816,7 @@ impl Server {
                                 hover: result.hover,
                                 can_increase_verbosity: result.can_increase_verbosity,
                             });
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if let Some(params) = as_request::<InlayHintRequest>(&x) {
@@ -2830,7 +2830,7 @@ impl Server {
                                     None
                                 }
                             };
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if let Some(params) = as_request::<InlayHintResolveRequest>(&x) {
@@ -2838,7 +2838,7 @@ impl Server {
                         Err(response) => responder.send(response),
                         Ok(params) => {
                             let hint = self.inlay_hint_resolve(&transaction, params);
-                            responder.send(new_response(x.id, Ok(hint)));
+                            responder.ok(hint);
                         }
                     }
                 } else if let Some(params) = as_request::<OverrideCodeLensRequest>(&x) {
@@ -2853,10 +2853,7 @@ impl Server {
                                 Ok(()) => {}
                                 Err((reason, responder)) => {
                                     telemetry_event.set_empty_response_reason(reason);
-                                    responder.send(new_response(
-                                        x.id,
-                                        Ok(Vec::<OverrideCodeLensTargets>::new()),
-                                    ));
+                                    responder.ok(Vec::<OverrideCodeLensTargets>::new());
                                 }
                             }
                         }
@@ -2873,7 +2870,7 @@ impl Server {
                                     None
                                 }
                             };
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if let Some(params) = as_request::<CodeLensResolveRequest>(&x) {
@@ -2904,7 +2901,7 @@ impl Server {
                                     None
                                 }
                             };
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if let Some(params) = as_request::<SemanticTokensDeltaRequest>(&x) {
@@ -2919,7 +2916,7 @@ impl Server {
                                         None
                                     }
                                 };
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if let Some(params) = as_request::<SemanticTokensRangeRequest>(&x) {
@@ -2933,7 +2930,7 @@ impl Server {
                                     None
                                 }
                             };
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if let Some(params) = as_request::<DocumentSymbolRequest>(&x) {
@@ -2947,7 +2944,7 @@ impl Server {
                                     None
                                 }
                             };
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if let Some(params) = as_request::<WorkspaceSymbolRequest>(&x) {
@@ -3002,10 +2999,7 @@ impl Server {
                             // cancellation handle and resetting it before the handler runs.
                             responder.detach_cancellation();
                             transaction.reset_cancellation();
-                            responder.send(new_response(
-                                x.id,
-                                Ok(self.provide_type(&mut transaction, params)),
-                            ));
+                            responder.ok(self.provide_type(&mut transaction, params));
                         }
                     }
                 } else if let Some(params) = as_request::<WillRenameFilesRequest>(&x) {
@@ -3020,13 +3014,10 @@ impl Server {
                                 .and_then(|w| w.workspace_edit.as_ref())
                                 .and_then(|we| we.document_changes)
                                 .unwrap_or(false);
-                            responder.send(new_response(
-                                x.id,
-                                Ok(self.will_rename_files(
-                                    &transaction,
-                                    params,
-                                    supports_document_changes,
-                                )),
+                            responder.ok(self.will_rename_files(
+                                &transaction,
+                                params,
+                                supports_document_changes,
                             ));
                         }
                     }
@@ -3041,7 +3032,7 @@ impl Server {
                                     Vec::new()
                                 }
                             };
-                            responder.send(new_response(x.id, Ok(result)));
+                            responder.ok(result);
                         }
                     }
                 } else if let Some(params) = as_request::<SelectionRangeRequest>(&x) {
@@ -3055,7 +3046,7 @@ impl Server {
                                     None
                                 }
                             };
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if let Some(params) = as_request::<CallHierarchyPrepareRequest>(&x) {
@@ -3069,7 +3060,7 @@ impl Server {
                                     None
                                 }
                             };
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if let Some(params) = as_request::<CallHierarchyIncomingCallsRequest>(&x) {
@@ -3084,7 +3075,7 @@ impl Server {
                                     telemetry_event.activity_key.clone(),
                                 )
                             {
-                                responder.send(new_response(x.id, Ok(None::<()>)));
+                                responder.ok(None::<()>);
                                 telemetry_event.set_empty_response_reason(reason);
                             }
                         }
@@ -3101,7 +3092,7 @@ impl Server {
                                     telemetry_event.activity_key.clone(),
                                 )
                             {
-                                responder.send(new_response(x.id, Ok(None::<()>)));
+                                responder.ok(None::<()>);
                                 telemetry_event.set_empty_response_reason(reason);
                             }
                         }
@@ -3117,7 +3108,7 @@ impl Server {
                                     None
                                 }
                             };
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if let Some(params) = as_request::<TypeHierarchySupertypesRequest>(&x) {
@@ -3130,7 +3121,7 @@ impl Server {
                                 params,
                                 telemetry_event.activity_key.clone(),
                             ) {
-                                responder.send(new_response(x.id, Ok(None::<()>)));
+                                responder.ok(None::<()>);
                                 telemetry_event.set_empty_response_reason(reason);
                             }
                         }
@@ -3145,7 +3136,7 @@ impl Server {
                                 params,
                                 telemetry_event.activity_key.clone(),
                             ) {
-                                responder.send(new_response(x.id, Ok(None::<()>)));
+                                responder.ok(None::<()>);
                                 telemetry_event.set_empty_response_reason(reason);
                             }
                         }
@@ -3157,7 +3148,7 @@ impl Server {
                             let ranges = self
                                 .docstring_ranges(&transaction, &text_document)
                                 .unwrap_or_default();
-                            responder.send(new_response(x.id, Ok(ranges)));
+                            responder.ok(ranges);
                         }
                     }
                 } else if let Some(params) = as_request::<TypeErrorDisplayStatusRequest>(&x) {
@@ -3184,17 +3175,17 @@ impl Server {
                                     }
                                 }
                             };
-                            responder.send(new_response(x.id, Ok(response)));
+                            responder.ok(response);
                         }
                     }
                 } else if &x.method == "testing/doNotCommitNextRecheck" {
                     self.do_not_commit_recheck.store(true, Ordering::SeqCst);
                     info!("Set do_not_commit_recheck flag to true");
-                    responder.send(new_response(x.id, Ok(())));
+                    responder.ok(());
                 } else if &x.method == "testing/continueRecheck" {
                     self.do_not_commit_recheck.store(false, Ordering::SeqCst);
                     info!("Set do_not_commit_recheck flag to false");
-                    responder.send(new_response(x.id, Ok(())));
+                    responder.ok(());
                 } else {
                     responder.send(Response::new_err(
                         x.id.clone(),
@@ -5979,10 +5970,7 @@ impl Server {
                 }
                 match result {
                     Ok(results) => {
-                        responder.send(new_response(
-                            request_id,
-                            Ok(Some(transform_result(results))),
-                        ));
+                        responder.ok(Some(transform_result(results)));
                     }
                     Err(RequestError::Cancelled) => {
                         telemetry_event.cancel_reason = Some(TelemetryCancelReason::Interrupted);
