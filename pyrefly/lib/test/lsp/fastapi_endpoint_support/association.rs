@@ -72,6 +72,19 @@ client.get("")
 }
 
 #[test]
+fn endpoint_client_after_many_narrows() {
+    let code = format!(
+        "{APP}\nclient = TestClient(app)\n{}client.get(\"/users\")\n",
+        "assert client is not None\n".repeat(150),
+    );
+    let (state, handle) = state_for(&code);
+    assert_eq!(
+        definition_names(&state, &handle, position(&code, "/users\"", 2)),
+        vec!["handler"]
+    );
+}
+
+#[test]
 fn endpoint_client_and_application_aliases() {
     let code = format!(
         "{APP}\napp_alias = app\nConstructor = TestClient\noriginal = Constructor(app_alias)\nclient = original\nclient.get(\"/users\")\n"

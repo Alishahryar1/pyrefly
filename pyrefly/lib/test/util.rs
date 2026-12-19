@@ -1324,6 +1324,23 @@ impl TestEnv {
     }
 }
 
+/// A module whose function `f` narrows all 150 attributes of its parameter `x` in turn, more narrows
+/// of one name than a narrow chain keeps between checkpoints (`MAX_FLOW_NARROW_DEPTH`), followed by
+/// the lines of `tail` in its body.
+pub(crate) fn code_after_long_narrow_chain(tail: &str) -> String {
+    const N: usize = 150;
+    let mut code = String::from("class C:\n");
+    for i in 0..N {
+        code.push_str(&format!("    a{i}: int | None\n"));
+    }
+    code.push_str("def f(x: C) -> None:\n");
+    for i in 0..N {
+        code.push_str(&format!("    assert x.a{i} is not None\n"));
+    }
+    code.push_str(tail);
+    code
+}
+
 pub(crate) fn code_frame_of_source_at_range(source: &str, range: TextRange) -> String {
     let index = LineIndex::from_source_text(source);
     let start_loc = index.line_column(range.start(), source);

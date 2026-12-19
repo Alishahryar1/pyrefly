@@ -11,7 +11,6 @@ use pyrefly_python::ast::Ast;
 use pyrefly_python::module::Module;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::short_identifier::ShortIdentifier;
-use pyrefly_util::gas::Gas;
 use ruff_python_ast::AnyNodeRef;
 use ruff_python_ast::ModModule;
 use ruff_text_size::Ranged;
@@ -42,11 +41,10 @@ pub(crate) fn import_module_code_action(
     let answers = transaction.get_answers(handle)?;
     let bindings = answers.bindings();
     let mut idx = bindings.read_target(ShortIdentifier::expr_name(receiver))?;
-    let mut gas = Gas::new(100);
+    // This walk stops at every join, so revisiting a key cannot uncover a definition.
+    let mut steps = 0..bindings.keys::<Key>().len();
     let import_range = loop {
-        if gas.stop() {
-            return None;
-        }
+        steps.next()?;
         let key = bindings.idx_to_key(idx);
         match bindings.get(idx) {
             Binding::Module(_) if matches!(key, Key::Import(..) | Key::Definition(..)) => {

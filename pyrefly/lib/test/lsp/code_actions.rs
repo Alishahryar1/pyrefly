@@ -1166,6 +1166,24 @@ fn insertion_test_implicit_import() {
             "def f(items: list[int]):\n    import foo\n    for _ in items:\n        print(foo.bar.x)\n        import foo\n",
             None,
         ),
+        (
+            &format!(
+                "import foo\n{}x = foo.bar.x\n",
+                "assert foo is not None\n".repeat(150)
+            ),
+            Some(&format!(
+                "import foo.bar\n{}x = foo.bar.x\n",
+                "assert foo is not None\n".repeat(150)
+            )),
+        ),
+        // The fix does not look past a join, however long the chain of narrows after it.
+        (
+            &format!(
+                "def f(flag: bool):\n    import foo\n    if flag:\n        assert foo is not None\n    else:\n        assert foo is not None\n{}    return foo.bar.x\n",
+                "    assert foo is not None\n".repeat(98)
+            ),
+            None,
+        ),
     ] {
         let env = || {
             let mut env = TestEnv::new();

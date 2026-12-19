@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::fmt::Write;
 use std::fs;
 use std::slice;
 use std::sync::Arc;
@@ -36,6 +37,7 @@ use crate::state::require::Require;
 use crate::state::state::State;
 use crate::test::lsp::fastapi_endpoint_support::report_with_framework;
 use crate::test::util::TestEnv;
+use crate::test::util::code_after_long_narrow_chain;
 use crate::test::util::code_frame_of_source_at_range;
 use crate::test::util::extract_cursors_for_test;
 use crate::test::util::get_batched_lsp_operations_report;
@@ -5934,4 +5936,67 @@ Definition Result: None
         .trim(),
         report.trim(),
     );
+}
+
+#[test]
+fn goto_def_after_long_narrow_chain() {
+    let code = code_after_long_narrow_chain("    x\n#   ^\n");
+    let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+    assert!(report.contains("def f(x: C) -> None:"), "got: {report}");
+}
+
+// A merge before a long chain of narrows still leads back to the parameter.
+#[test]
+fn goto_def_after_merge_and_long_narrow_chain() {
+    let mut code = String::from("class C:\n");
+    for i in 0..199 {
+        writeln!(code, "    a{i}: int | None").unwrap();
+    }
+    code.push_str(
+        "def f(x: C, cond: bool) -> None:\n    if cond:\n        assert x.a0 is not None\n",
+    );
+    for i in 1..199 {
+        writeln!(code, "    assert x.a{i} is not None").unwrap();
+    }
+    code.push_str("    x\n#   ^\n");
+    let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+    assert!(
+        report.contains("def f(x: C, cond: bool) -> None:"),
+        "got: {report}"
+    );
+}
+
+// Neither scope binds the global that it narrows.
+#[test]
+fn goto_def_of_global_after_long_narrow_chain() {
+    let mut code = String::from("class C:\n");
+    for i in 0..199 {
+        writeln!(code, "    a{i}: int | None").unwrap();
+    }
+    code.push_str("g = C()\nclass K:\n");
+    for i in 0..150 {
+        writeln!(code, "    assert g.a{i} is not None").unwrap();
+    }
+    code.push_str("    g\n#   ^\ndef f() -> None:\n");
+    for i in 0..199 {
+        writeln!(code, "    assert g.a{i} is not None").unwrap();
+    }
+    code.push_str("    g\n#   ^\n");
+    let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+    assert_eq!(report.matches("g = C()").count(), 2, "got: {report}");
+}
+
+// A write to an attribute of a global in a function starts from a promoted read.
+#[test]
+fn goto_def_of_global_written_in_function() {
+    let mut code = String::from("class C:\n    a: int = 0\ng = C()\n");
+    for writes in [99, 199] {
+        writeln!(code, "def f{writes}() -> None:").unwrap();
+        for _ in 0..writes {
+            code.push_str("    g.a = 1\n");
+        }
+        code.push_str("    g\n#   ^\n");
+    }
+    let report = get_batched_lsp_operations_report(&[("main", &code)], get_test_report);
+    assert_eq!(report.matches("3 | g = C()").count(), 2, "got: {report}");
 }

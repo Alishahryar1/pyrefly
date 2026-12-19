@@ -52,7 +52,8 @@ fn unambiguous_reference(transaction: &Transaction<'_>, handle: &Handle, referen
     let Some(mut index) = bindings.read_target(ShortIdentifier::expr_name(name)) else {
         return false;
     };
-    for _ in 0..100 {
+    // This walk stops at every join, so revisiting a key cannot uncover a definition.
+    for _ in 0..bindings.keys::<Key>().len() {
         let current_key = bindings.idx_to_key(index);
         let binding = bindings.get(index);
         if matches!(binding, Binding::Phi(..) | Binding::LoopPhi(..)) {
