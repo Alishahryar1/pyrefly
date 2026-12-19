@@ -3057,19 +3057,13 @@ impl<'a> BindingsBuilder<'a> {
                 self.scopes.mark_parameter_used(name.key());
                 self.scopes.mark_import_used(name.key());
                 self.scopes.mark_variable_used(name.key(), value_idx);
+                let found = idx;
                 let idx = self.flow_idx_key(name.key(), idx);
                 let value_idx = value_idx.map(|value_idx| self.flow_idx_key(name.key(), value_idx));
                 if usage.checks_initialization() && initialized != InitializationStatus::Initialized
                 {
-                    // When we use a variable, we mark it as initialized
-                    // If the variable was uninitialized before, this will
-                    // prevent us from emitting errors for every subsequent usage
-                    let style = self
-                        .scopes
-                        .flow_style_for_name(name.key())
-                        .map(FlowStyle::assume_initialized)
-                        .unwrap_or(FlowStyle::Other);
-                    self.scopes.define_in_current_flow(name, idx, style);
+                    // Count the name as initialized from here on, so that it is reported once.
+                    self.scopes.mark_initialized_after_read(name, found, idx);
                     if let Some(checked) = self.checked_reads.last_mut() {
                         checked.push((self.scopes.current_scope_range(), (*name.key()).clone()));
                     }

@@ -10,6 +10,7 @@
 use pyrefly_python::sys_info::PythonPlatform;
 
 use crate::test::util::TestEnv;
+use crate::test::util::testcase_for_macro;
 use crate::testcase;
 
 testcase!(
@@ -3135,3 +3136,123 @@ if False:
     global qux  # E: This code is unreachable  # E: `qux` was assigned in the current scope before the global declaration
 "#,
 );
+
+// A read that may find a name uninitialized counts the name as initialized from then on and
+// A read in a class body skips the body's entry for a name that is unset there, and a read that
+// finds the enclosing name possibly unset counts it as set with the enclosing value, which later
+// reads in the body see. A read that finds the body's own entry keeps it.
+testcase!(
+    test_class_body_read_past_unset_name_sees_enclosing_value,
+    r#"
+import random
+from typing import Literal, assert_type
+if random.random() > 0.5:
+    x = 1
+    y = 1
+class C:
+    x = "a"
+    del x
+    print(x)  # E: `x` may be uninitialized
+    assert_type(x, Literal[1])
+    try:
+        raise ValueError()
+    except ValueError as y:
+        pass
+    print(y)  # E: `y` may be uninitialized
+    assert_type(y, Literal[1])
+    if random.random() > 0.5:
+        z = "a"
+    print(z)  # E: `z` may be uninitialized
+    assert_type(z, Literal["a"])
+"#,
+);
+
+// changes nothing else: the name keeps its value, its narrows, the narrows and writes of its
+// attributes, and the facts about it.
+testcase!(
+    test_read_that_may_find_a_name_uninitialized_keeps_its_flow,
+    r#"
+from typing import Literal, assert_type
+
+class A:
+    a: int | None = None
+
+def foo() -> None: ...
+def flag() -> bool: ...
+
+def keeps_narrow(c: bool, y: int | None) -> None:
+    if c:
+        x = y
+        assert x is not None
+    else:
+        foo()
+    assert_type(x, int)  # E: `x` may be uninitialized
+    assert_type(x, int)
+
+def keeps_attribute_narrow(c: bool) -> None:
+    if c:
+        x = A()
+        x.a = 1
+    else:
+        foo()
+    assert_type(x.a, Literal[1])  # E: `x` may be uninitialized
+    assert_type(x.a, Literal[1])
+
+def keeps_attribute_writes(c: bool, d: bool) -> None:
+    if c:
+        x = A()
+        x.a = 1
+    else:
+        foo()
+    print(x)  # E: `x` may be uninitialized
+    if d:
+        x.a = None
+    assert_type(x.a, Literal[1] | None)
+
+def keeps_loop_prior(c: bool, ys: list[int]) -> None:
+    if c:
+        n = 0
+    else:
+        foo()
+    print(n)  # E: `n` may be uninitialized
+    for y in ys:
+        n += y
+    assert_type(n, int)
+
+def keeps_excluded_none_pair(c: bool, y: int | None, z: int | None) -> None:
+    if c:
+        x = y
+    if x is None and z is None:  # E: `x` may be uninitialized
+        return
+    if x is None:
+        assert_type(z, int)
+
+def keeps_guarded_initialization(c: bool) -> None:
+    if c:
+        g = flag()
+    if g:  # E: `g` may be uninitialized
+        x = 1
+    if g:
+        print(x)
+"#,
+);
+
+// A read that may find a name uninitialized keeps the name's narrows, so the narrows after it
+// continue their chain, which keeps them all through its checkpoints.
+#[test]
+fn test_narrow_chain_continues_through_a_read_that_may_find_its_name_uninitialized()
+-> anyhow::Result<()> {
+    let narrows = "    assert x is not None\n".repeat(150);
+    let contents = format!(
+        r#"
+from typing import assert_type
+def f(c: bool, y: int | None) -> None:
+    if c:
+        x = y
+        assert x is not None
+    print(x)  # E: `x` may be uninitialized
+{narrows}    assert_type(x, int)
+"#
+    );
+    testcase_for_macro(TestEnv::new(), &contents, file!(), line!())
+}

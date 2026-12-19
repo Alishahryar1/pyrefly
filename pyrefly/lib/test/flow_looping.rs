@@ -1381,6 +1381,35 @@ def foo(cond: bool):
     "#,
 );
 
+// A read that may find a name uninitialized counts it as set without assigning it, so a branch
+// that reads it assigns nothing: inside a loop, the name keeps the value of the loop's head, and
+// the branch's guard implies only that the name is initialized afterwards.
+testcase!(
+    test_read_in_guarded_branch_in_loop_assigns_nothing,
+    r#"
+from typing import Literal, assert_type
+
+def read_in_handler(a: bool, items: list[int]) -> None:
+    for _ in items:
+        try:
+            if a:
+                y = 9
+        except ValueError:
+            if a:
+                assert_type(y, Literal[9])  # E: `y` may be uninitialized
+        if a:
+            assert_type(y, Literal[9])
+
+def read_before_assignment(a: bool, items: list[int]) -> None:
+    for i in items:
+        if a:
+            print(z)  # E: `z` may be uninitialized
+        if a:
+            print(z)
+        z = i
+"#,
+);
+
 // Regression test for https://github.com/pyrefly-org/pyrefly/issues/714
 testcase!(
     test_loop_variable_type_with_cross_branch_reassignment,

@@ -1000,7 +1000,9 @@ pub(crate) struct GuardedBranch {
     guard: Name,
     test: AtomicNarrowOp,
     guard_value: FlowIdx,
-    values: Vec<(Name, Idx<Key>)>,
+    /// The names that the branch initializes, each with the value the branch assigns it, if it
+    /// assigns one.
+    values: Vec<(Name, Option<Idx<Key>>)>,
 }
 
 /// Compares facts regardless of whether they are active. The cheap fields come first, so
@@ -5062,6 +5064,35 @@ impl Scopes {
         }
     }
 
+    /// Count `name` as initialized on the rest of the current path after a read that checked
+    /// whether it is and found `found`, which is `idx`. The read assigns nothing: if it found the
+    /// name's entry in the current scope's flow, the entry keeps its value, its narrows and the
+    /// facts about it, and only its initialization changes. A read that found the name elsewhere,
+    /// in an enclosing scope or past a class body's entry for a name that is unset there, gives
+    /// the current scope an entry whose value is `idx`, as an assignment would, and so does a read
+    /// of an entry whose value is still a loop's head: the end of the loop may resolve the head to
+    /// one value in the loop's raise points (see `resolve_head_phis`), and a handler that joins
+    /// them would then lose the raise point of the read itself, where the name is unset.
+    pub(crate) fn mark_initialized_after_read(
+        &mut self,
+        name: Hashed<&Name>,
+        found: FlowIdx,
+        idx: Idx<Key>,
+    ) {
+        if self.current().flow_info(name).is_some_and(|info| {
+            info.idx() == found
+                && matches!(info.value().map(|value| value.idx), Some(FlowIdx::Key(_)))
+        }) {
+            self.assume_initialized(name.key());
+        } else {
+            let style = self
+                .flow_style_for_name(name.key())
+                .map(FlowStyle::assume_initialized)
+                .unwrap_or(FlowStyle::Other);
+            self.define_in_current_flow(name, idx, style);
+        }
+    }
+
     /// Handle a delete operation by marking a name as uninitialized in this flow.
     ///
     /// Don't change the type if one is present - downstream we'll emit
@@ -5230,8 +5261,21 @@ impl Scopes {
                                 == info.value().map(|value| value.idx)
                     })
                 {
-                    // An assignment in this branch has a concrete key, even inside a loop.
-                    Some((scope.flow.name(id).clone(), info.idx().after_loops()))
+                    // A read that found the name possibly uninitialized marks it initialized
+                    // without assigning it (see `mark_initialized_after_read`), so its value is
+                    // the one at the fork, which may be a loop's head, and the branch assigns
+                    // nothing. An assignment in this branch has a concrete key, even inside a loop.
+                    let assigned = !at_fork.is_some_and(|(base, stamp)| {
+                        scope
+                            .seen_at(fork.mark, id, base, stamp)
+                            .value()
+                            .map(|value| value.idx)
+                            == info.value().map(|value| value.idx)
+                    });
+                    Some((
+                        scope.flow.name(id).clone(),
+                        assigned.then(|| info.idx().after_loops()),
+                    ))
                 } else {
                     None
                 }
@@ -7206,20 +7250,20 @@ impl<'a> BindingsBuilder<'a> {
             let guard_key = self.flow_idx_key(&branch.guard, branch.guard_value);
             let scope = self.scopes.current_mut();
             for (name, value) in branch.values {
-                let merged_value = scope
-                    .flow_value(Hashed::new(&name))
-                    .expect("a merged branch assignment has a value")
-                    .idx;
+                let value = value.map(|value| GuardedValue {
+                    guard: guard_key,
+                    value,
+                    merged_value: scope
+                        .flow_value(Hashed::new(&name))
+                        .expect("a merged branch assignment has a value")
+                        .idx,
+                });
                 let fact = GuardedInitialization {
                     guard: branch.guard.clone(),
                     test: branch.test.clone(),
                     guard_value: branch.guard_value,
                     name,
-                    value: Some(GuardedValue {
-                        guard: guard_key,
-                        value,
-                        merged_value,
-                    }),
+                    value,
                     active: false,
                 };
                 if let Some(existing) = scope
@@ -7229,7 +7273,10 @@ impl<'a> BindingsBuilder<'a> {
                     .iter_mut()
                     .find(|existing| **existing == fact)
                 {
-                    existing.value = fact.value;
+                    // A branch that only reads the name keeps the value an earlier one assigned.
+                    if fact.value.is_some() {
+                        existing.value = fact.value;
+                    }
                 } else {
                     scope.flow.facts.guarded_initializations.push(fact);
                 }
@@ -10968,6 +11015,37 @@ impl<'a> BindingsBuilder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A read assigns nothing, so marking a name initialized after a read that checked it keeps the
+    // name's value and narrow.
+    #[test]
+    fn read_marks_a_name_initialized_without_reassigning_it() {
+        let mut scopes = Scopes::module(TextRange::default(), false, false);
+        let name = Name::new_static("x");
+        let (value, narrow) = (Idx::new(0), Idx::new(1));
+        scopes.define_in_current_flow(Hashed::new(&name), value, FlowStyle::PossiblyUninitialized);
+        let narrowed = scopes.narrowed_entry(Hashed::new(&name), narrow);
+        scopes
+            .current_mut()
+            .update_flow(Hashed::new(&name), |_| Some(narrowed));
+        scopes.mark_initialized_after_read(Hashed::new(&name), FlowIdx::Key(narrow), narrow);
+        let info = scopes.get_flow_info(&name).expect("the name has an entry");
+        assert_eq!(
+            info.value().expect("the name has a value").idx,
+            FlowIdx::Key(value),
+            "the read keeps the value"
+        );
+        assert_eq!(
+            info.idx(),
+            FlowIdx::Key(narrow),
+            "the read keeps the narrow"
+        );
+        assert_eq!(
+            info.initialized(),
+            InitializationStatus::Initialized,
+            "later reads are not reported"
+        );
+    }
 
     #[test]
     fn narrow_update_keeps_the_value_and_loop_prior() {

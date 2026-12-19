@@ -3074,3 +3074,35 @@ def after_try() -> None:
         assert_type(x, Literal[1])
 "#,
 );
+
+// The test of a loop whose body always ends in `break` reads a name that only the body binds, so
+// no back edge reaches the loop's head and its phi is one value. The read reports the name and
+// counts it as set from then on, but its raise point still holds the name unset, so the handler and
+// the `finally` body that it reaches find the name possibly unset.
+testcase!(
+    test_raise_point_of_loop_test_read_whose_body_always_breaks,
+    r#"
+def get() -> int: ...
+
+def in_handler() -> None:
+    try:
+        while g:  # E: `g` may be uninitialized
+            g = get()
+            break
+        else:
+            print(1)
+    except NameError:
+        print(g)  # E: `g` may be uninitialized
+
+def in_finally() -> None:
+    try:
+        while h:  # E: `h` may be uninitialized
+            break
+            h = get()  # E: This code is unreachable
+    except NameError:
+        pass
+    finally:
+        print(h)  # E: `h` may be uninitialized
+    print(h)  # E: `h` may be uninitialized
+"#,
+);
