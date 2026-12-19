@@ -105,7 +105,7 @@ static_assertions = "1.1.0"
 tempfile = "3.27.0"
 thin-vec = "0.2.21"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["macros", "rt"] }
+tokio = { version = "1.54.2", features = ["macros", "rt"] }
 toml = { version = "1.2.1", features = ["preserve_order"] }
 tracing = { version = "0.1.44", features = ["attributes", "valuable"] }
 uuid = { version = "1.29.3", features = ["rng-getrandom", "v4"] }
