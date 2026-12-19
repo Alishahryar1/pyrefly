@@ -72,8 +72,11 @@ def foo(x: tuple[int, str], y: tuple[int, ...], z: tuple[int, *tuple[str, ...], 
 testcase!(
     test_empty_tuple,
     r#"
-from typing import assert_type
+from typing import Iterator, Never, assert_type
+
 assert_type((), tuple[()])
+assert_type(iter(()), Iterator[Never])
+assert_type(().__iter__(), Iterator[Never])
 "#,
 );
 

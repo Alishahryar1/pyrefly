@@ -517,18 +517,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Erase the structural information (length, ordering) Type::Tuple return the union of the contents
-    /// Use to generate the type parameters for the Type::ClassType representation of tuple
+    /// Erase length and order by taking the union of the element types.
+    /// For an empty tuple, the empty union gives `Never`.
     pub(crate) fn erase_tuple_type(&self, tuple: Tuple) -> ClassType {
         match tuple {
             Tuple::Unbounded(element) => self.stdlib.tuple(*element),
-            Tuple::Concrete(elements) => {
-                if elements.is_empty() {
-                    self.stdlib.tuple(self.heap.mk_any_implicit())
-                } else {
-                    self.stdlib.tuple(self.unions(elements))
-                }
-            }
+            Tuple::Concrete(elements) => self.stdlib.tuple(self.unions(elements)),
             Tuple::Unpacked(f) => {
                 let (prefix, middle, suffix) = f.into_parts();
                 let mut elements = prefix;
